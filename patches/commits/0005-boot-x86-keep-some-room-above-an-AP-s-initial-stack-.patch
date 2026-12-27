@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:44:02 +0900
-Subject: [PATCH 05/22] boot/x86: keep some room above an AP's initial stack
+Subject: [PATCH 05/24] boot/x86: keep some room above an AP's initial stack
  pointer
 
 -mincoming-stack-boundary=2 makes gcc realign the stack in

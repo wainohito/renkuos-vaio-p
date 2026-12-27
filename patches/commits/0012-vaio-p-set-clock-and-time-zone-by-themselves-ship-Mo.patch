@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 23:20:08 +0900
-Subject: [PATCH 12/22] vaio-p: set clock and time zone by themselves, ship
+Subject: [PATCH 12/24] vaio-p: set clock and time zone by themselves, ship
  Mozc
 
 A machine with an empty CMOS battery starts in 2009, and every HTTPS

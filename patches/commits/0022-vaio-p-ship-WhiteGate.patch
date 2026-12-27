@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 21:07:32 +0900
-Subject: [PATCH 22/22] vaio-p: ship WhiteGate
+Subject: [PATCH 22/24] vaio-p: ship WhiteGate
 
 The 32-bit package of WhiteGate 0.3.3, a firewall that asks before a
 program connects, with GLib and JSON-GLib from HaikuPorts. It starts

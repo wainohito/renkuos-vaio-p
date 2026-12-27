@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:56:56 +0900
-Subject: [PATCH 06/22] apps: add TubeView, a YouTube player for the Intel
+Subject: [PATCH 06/24] apps: add TubeView, a YouTube player for the Intel
  GMA500
 
 Search results with pictures on the left, the video on the right or on

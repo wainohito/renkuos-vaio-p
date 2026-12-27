@@ -16,7 +16,7 @@ USB メモリから起動すると、そのまま試すことも、内蔵ディ�
 - **RenkuOS** main（[`fc1869d04a`](https://github.com/RenkuOS/Source/commit/fc1869d04a)、2026-12-27）
 - **VAIO P 用パッチ**（[rainygirl/renkuos-sony-vaio-p-patch](https://github.com/rainygirl/renkuos-sony-vaio-p-patch) `3e05d76`）。2 つ目の CPU の起動、USB、無線 LAN、Sony EC（輝度キーと無線スイッチ）、GMA500 のハードウェアカーソル、CPU の周波数制御、Web カメラ、録音などです。
 - **TubeView**: YouTube を検索して再生するアプリです。GMA500 の動画デコーダー（MSVDX）とビデオオーバーレイを使うので、1080p の H.264 もなめらかに再生できます。ターミナルの `PoulsboPlayer ファイル名` で、手元の H.264 動画も再生できます。
-- **起動設定**（StartupItems）: 自動で起動するものと、いま動いているかを Deskbar のアイコンから確認・変更するアプリです。
+- **起動設定**（StartupItems）: 自動で起動するものと、いま動いているかを Deskbar の青い電源マークのアイコンから確認・変更します。「環境設定」に入っています。
 - **[WhiteGate](https://github.com/wainohito/whitegate)** 0.3.3: アプリが通信しようとしたときに、許可するかを聞くファイアウォールです。開いたときから動きます（自動では起動しません）。
 - **日本語入力**: [Mozc 3.35.6354](https://github.com/wainohito/mozc/tree/renkuos-x86_gcc2h)、[TerminalJ+](https://github.com/wainohito/terminalj-plus/tree/x86_gcc2h) 1.0.0-2（カーソル位置で変換できるターミナル）、Noto Sans CJK JP、デスクトップの「Mozc-Qt」フォルダ（Falkon や Dooble などの Qt アプリでも、カーソル位置で変換できるようにするパッケージとインストーラー。Qt のアプリを入れたあとで使ってください）。
 - **R Chromium** 114.0.5735.199-38（rainygirl さんの Chromium の 32 ビット版）と、動作に必要なライブラリ。
@@ -55,11 +55,11 @@ USB メモリから起動すると、そのまま試すことも、内蔵ディ�
 ## 動作確認
 VAIO P の実機 2 台で確認しました。
 - VGN-P70H（Atom Z520、Atheros の無線 LAN）: 起動、2 つの CPU、有線・無線 LAN、無線スイッチと輝度キー、TubeView の検索と再生（12 月 23 日の版）
-- Atom Z530、Intel の無線 LAN の VAIO P: USB メモリからの起動、2 つの CPU、時計とタイムゾーンの自動設定、有線 LAN（再生しながら 34 MB/s）、TubeView の検索と再生（映像と音）、画面を消す・戻す、R Chromium（公開する版の直前の版）
+- Atom Z530、Intel の無線 LAN の VAIO P: USB メモリからの起動、2 つの CPU、時計とタイムゾーンの自動設定、有線 LAN（再生しながら 34 MB/s）、TubeView の検索と再生（映像と音）、画面を消す・戻す、R Chromium、起動設定、WhiteGate を動かしたままの TubeView（差し替え前の 20261227 か、その直前の版）
 
 仮想マシン（QEMU）では、日本語でのインストール、時計が 2009 年にずれた状態からの時刻合わせ、Mozc、TerminalJ+、WebPositive、R Chromium、起動設定、WhiteGate を確認しました。
 
-まだ実機で確認していないもの: この版の内蔵ディスクへのインストール、Intel の無線 LAN での通信、WhiteGate。
+まだ実機で確認していないもの: この版の内蔵ディスクへのインストール、Intel の無線 LAN での通信。
 
 ## 変更点
 RenkuOS からの変更は `patches/renku-vaio-p.diff` に全部入っています。`patches/commits/` は、それをコミットごとに分けたもので、それぞれに理由を書いています（`git am --keep-cr` で当てられます）。

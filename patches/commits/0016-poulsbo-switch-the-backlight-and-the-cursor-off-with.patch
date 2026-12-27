@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 19:41:57 +0900
-Subject: [PATCH 16/22] poulsbo: switch the backlight and the cursor off with
+Subject: [PATCH 16/24] poulsbo: switch the backlight and the cursor off with
  DPMS
 
 The backlight went through the generic backlight module of sony_ec,

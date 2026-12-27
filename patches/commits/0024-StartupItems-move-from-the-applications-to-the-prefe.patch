@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:21:13 +0900
+Subject: [PATCH 24/24] StartupItems: move from the applications to the
+ preferences
+
+It sets what starts by itself, so people look for it among the
+preferences.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/images/definitions/regular                        | 3 +--
+ data/catalogs/{apps => preferences}/startupitems/ja.catkeys | 0
+ data/system/boot/first_login/default_deskbar_items.sh       | 2 +-
+ src/apps/Jamfile                                            | 1 -
+ src/preferences/Jamfile                                     | 1 +
+ src/{apps => preferences}/startupitems/Jamfile              | 2 +-
+ src/{apps => preferences}/startupitems/StartupItems.cpp     | 0
+ src/{apps => preferences}/startupitems/StartupItems.rdef    | 0
+ 8 files changed, 4 insertions(+), 5 deletions(-)
+ rename data/catalogs/{apps => preferences}/startupitems/ja.catkeys (100%)
+ rename src/{apps => preferences}/startupitems/Jamfile (85%)
+ rename src/{apps => preferences}/startupitems/StartupItems.cpp (100%)
+ rename src/{apps => preferences}/startupitems/StartupItems.rdef (100%)
+
+diff --git a/build/jam/images/definitions/regular b/build/jam/images/definitions/regular
+index a34da83cc7..a8eb96fcad 100644
+--- a/build/jam/images/definitions/regular
++++ b/build/jam/images/definitions/regular
+@@ -57,7 +57,6 @@ SYSTEM_APPS += [ FFilterByBuildFeatures
+ 	SerialConnect
+ 	SoftwareUpdater
+ 	SoundRecorder
+-	StartupItems
+ 	TubeView@ffmpeg
+ ] ;
+ 
+@@ -76,7 +75,6 @@ DESKBAR_APPLICATIONS +=
+ 	SerialConnect
+ 	SoftwareUpdater
+ 	SoundRecorder
+-	StartupItems
+ 	TubeView
+ ;
+ 
+@@ -95,6 +93,7 @@ SYSTEM_PREFERENCES += [ FFilterByBuildFeatures
+ 	Repositories
+ 	ScreenSaver
+ 	Sounds
++	StartupItems
+ ] ;
+ 
+ SYSTEM_DEMOS += [ FFilterByBuildFeatures
+diff --git a/data/catalogs/apps/startupitems/ja.catkeys b/data/catalogs/preferences/startupitems/ja.catkeys
+similarity index 100%
+rename from data/catalogs/apps/startupitems/ja.catkeys
+rename to data/catalogs/preferences/startupitems/ja.catkeys
+diff --git a/data/system/boot/first_login/default_deskbar_items.sh b/data/system/boot/first_login/default_deskbar_items.sh
+index c188ea6de3..d94dce8a47 100755
+--- a/data/system/boot/first_login/default_deskbar_items.sh
++++ b/data/system/boot/first_login/default_deskbar_items.sh
+@@ -7,7 +7,7 @@
+ /boot/system/bin/desklink --add-volume
+ 
+ # show what starts by itself (SSH server, WhiteGate, ...)
+-/boot/system/apps/StartupItems
++/boot/system/preferences/StartupItems
+ 
+ # install KeymapSwitcher for certain locales
+ if [[ `locale -l` =~ ^(ru|uk|be)$ ]]; then
+diff --git a/src/apps/Jamfile b/src/apps/Jamfile
+index 76c3974209..aaeaaf00c6 100644
+--- a/src/apps/Jamfile
++++ b/src/apps/Jamfile
+@@ -52,7 +52,6 @@ HaikuSubInclude serialconnect ;
+ HaikuSubInclude showimage ;
+ HaikuSubInclude softwareupdater ;
+ HaikuSubInclude soundrecorder ;
+-HaikuSubInclude startupitems ;
+ HaikuSubInclude stylededit ;
+ HaikuSubInclude sudoku ;
+ HaikuSubInclude switcher ;
+diff --git a/src/preferences/Jamfile b/src/preferences/Jamfile
+index b913663c89..b0be8a371e 100644
+--- a/src/preferences/Jamfile
++++ b/src/preferences/Jamfile
+@@ -20,6 +20,7 @@ SubInclude HAIKU_TOP src preferences screen ;
+ SubInclude HAIKU_TOP src preferences screensaver ;
+ SubInclude HAIKU_TOP src preferences shortcuts ;
+ SubInclude HAIKU_TOP src preferences sounds ;
++SubInclude HAIKU_TOP src preferences startupitems ;
+ SubInclude HAIKU_TOP src preferences time ;
+ SubInclude HAIKU_TOP src preferences tracker ;
+ SubInclude HAIKU_TOP src preferences virtualmemory ;
+diff --git a/src/apps/startupitems/Jamfile b/src/preferences/startupitems/Jamfile
+similarity index 85%
+rename from src/apps/startupitems/Jamfile
+rename to src/preferences/startupitems/Jamfile
+index 8545e3ba29..4970222a44 100644
+--- a/src/apps/startupitems/Jamfile
++++ b/src/preferences/startupitems/Jamfile
+@@ -1,4 +1,4 @@
+-SubDir HAIKU_TOP src apps startupitems ;
++SubDir HAIKU_TOP src preferences startupitems ;
+ 
+ UsePublicHeaders [ FDirName add-ons network_settings ] ;
+ UsePrivateHeaders app ;
+diff --git a/src/apps/startupitems/StartupItems.cpp b/src/preferences/startupitems/StartupItems.cpp
+similarity index 100%
+rename from src/apps/startupitems/StartupItems.cpp
+rename to src/preferences/startupitems/StartupItems.cpp
+diff --git a/src/apps/startupitems/StartupItems.rdef b/src/preferences/startupitems/StartupItems.rdef
+similarity index 100%
+rename from src/apps/startupitems/StartupItems.rdef
+rename to src/preferences/startupitems/StartupItems.rdef
+-- 
+2.53.0
+

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:16:39 +0900
+Subject: [PATCH 23/24] vaio-p: put the StartupItems icon in the Deskbar at
+ first login
+
+The icon only appeared after the application had been opened once, so
+nothing in the Deskbar told whether the SSH server was running. Install
+it together with the other default Deskbar items.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ data/system/boot/first_login/default_deskbar_items.sh | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/data/system/boot/first_login/default_deskbar_items.sh b/data/system/boot/first_login/default_deskbar_items.sh
+index 21e0cd8b08..c188ea6de3 100755
+--- a/data/system/boot/first_login/default_deskbar_items.sh
++++ b/data/system/boot/first_login/default_deskbar_items.sh
+@@ -6,6 +6,9 @@
+ /boot/system/apps/PowerStatus --deskbar
+ /boot/system/bin/desklink --add-volume
+ 
++# show what starts by itself (SSH server, WhiteGate, ...)
++/boot/system/apps/StartupItems
++
+ # install KeymapSwitcher for certain locales
+ if [[ `locale -l` =~ ^(ru|uk|be)$ ]]; then
+    /boot/system/preferences/KeymapSwitcher --deskbar
+-- 
+2.53.0
+

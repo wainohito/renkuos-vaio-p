@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 20:00:42 +0900
-Subject: [PATCH 17/22] poulsbo: add the register read helper DPMS needs
+Subject: [PATCH 17/24] poulsbo: add the register read helper DPMS needs
 
 The current accelerant had only write32().
 

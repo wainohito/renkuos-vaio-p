@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 19:41:45 +0900
-Subject: [PATCH 14/22] input_server: add the method replicant once the Deskbar
+Subject: [PATCH 14/24] input_server: add the method replicant once the Deskbar
   runs
 
 Input methods installed in the system are loaded before the Deskbar

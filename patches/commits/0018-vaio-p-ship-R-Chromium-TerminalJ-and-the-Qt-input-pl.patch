@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 20:00:42 +0900
-Subject: [PATCH 18/22] vaio-p: ship R Chromium, TerminalJ+ and the Qt input
+Subject: [PATCH 18/24] vaio-p: ship R Chromium, TerminalJ+ and the Qt input
  plugins
 
 R Chromium 114.0.5735.199-38 with nss_x86 3.134, nspr_x86, libuuid and

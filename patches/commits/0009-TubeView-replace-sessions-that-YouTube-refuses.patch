@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wainohito <340108597+wainohito@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 10:05:04 +0900
-Subject: [PATCH 09/22] TubeView: replace sessions that YouTube refuses
+Subject: [PATCH 09/24] TubeView: replace sessions that YouTube refuses
 
 About one session in six gets addresses that all answer 403, for every
 film and quality. Try the address the way the player will, and start
