@@ -55,11 +55,11 @@ USB メモリから起動すると、そのまま試すことも、内蔵ディ�
 ## 動作確認
 VAIO P の実機 2 台で確認しました。
 - VGN-P70H（Atom Z520、Atheros の無線 LAN）: 起動、2 つの CPU、有線・無線 LAN、無線スイッチと輝度キー、TubeView の検索と再生（12 月 23 日の版）
-- Atom Z530、Intel の無線 LAN の VAIO P: USB メモリからの起動、2 つの CPU、時計とタイムゾーンの自動設定、有線 LAN（再生しながら 34 MB/s）、TubeView の検索と再生（映像と音）、画面を消す・戻す、R Chromium、起動設定、WhiteGate を動かしたままの TubeView（差し替え前の 20261227 か、その直前の版）
+- Atom Z530、Intel の無線 LAN の VAIO P: USB メモリからの起動、2 つの CPU、時計とタイムゾーンの自動設定、有線 LAN（再生しながら 34 MB/s）、TubeView の検索と再生（映像と音）、画面を消す・戻す、R Chromium、起動設定、WhiteGate を動かしたままの TubeView、内蔵ディスクへのインストール（差し替え前の 20261227 か、その直前の版）
 
 仮想マシン（QEMU）では、日本語でのインストール、時計が 2009 年にずれた状態からの時刻合わせ、Mozc、TerminalJ+、WebPositive、R Chromium、起動設定、WhiteGate を確認しました。
 
-まだ実機で確認していないもの: この版の内蔵ディスクへのインストール、Intel の無線 LAN での通信。
+まだ実機で確認していないもの: Intel の無線 LAN での通信。
 
 ## 変更点
 RenkuOS からの変更は `patches/renku-vaio-p.diff` に全部入っています。`patches/commits/` は、それをコミットごとに分けたもので、それぞれに理由を書いています（`git am --keep-cr` で当てられます）。
