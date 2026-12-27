@@ -1,8 +1,8 @@
-From 5c395389422a8c1871f107e233b656be93ff8697 Mon Sep 17 00:00:00 2001
-From: wainohito <wainohito@gmail.com>
-Date: Thu, 19 Nov 2026 02:22:09 +0900
-Subject: [PATCH 2/7] input_server: add the method replicant once the Deskbar
- runs
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:41:45 +0900
+Subject: [PATCH 14/22] input_server: add the method replicant once the Deskbar
+  runs
 
 Input methods installed in the system are loaded before the Deskbar
 starts, so adding their replicant failed ("Deskbar refuses to add method
@@ -16,24 +16,25 @@ How this was tested: on the 32-bit VAIO P image with Mozc in the system,
 in QEMU: the icon was missing on first boot before, shown after.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Signed-off-by: wainohito <wainohito@gmail.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
 ---
  src/servers/input/InputServer.cpp | 31 +++++++++++++++++++++++++++++--
  1 file changed, 29 insertions(+), 2 deletions(-)
 
 diff --git a/src/servers/input/InputServer.cpp b/src/servers/input/InputServer.cpp
-index c310803097..fbe8d6bd2f 100644
+index bb961c9558..d55b96cb44 100644
 --- a/src/servers/input/InputServer.cpp
 +++ b/src/servers/input/InputServer.cpp
-@@ -27,6 +27,7 @@
+@@ -28,6 +28,7 @@
  #include <FindDirectory.h>
  #include <Locker.h>
  #include <Message.h>
 +#include <MessageRunner.h>
  #include <OS.h>
  #include <Path.h>
- #include <Roster.h>
-@@ -40,6 +41,10 @@
+ #include <Resources.h>
+@@ -42,6 +43,10 @@
  
  #include <ServerProtocol.h>
  
@@ -44,7 +45,7 @@ index c310803097..fbe8d6bd2f 100644
  using std::nothrow;
  
  
-@@ -577,8 +582,30 @@ InputServer::MessageReceived(BMessage* message)
+@@ -639,8 +644,30 @@ InputServer::MessageReceived(BMessage* message)
  
  		case B_SOME_APP_LAUNCHED:
  		{

@@ -1,0 +1,858 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:44:53 +0900
+Subject: [PATCH 21/22] StartupItems: show and set what starts by itself
+
+An icon for the Deskbar. Its menu lists the SSH server, the clock
+synchronization, WhiteGate and the applications in ~/config/settings/boot/launch,
+tells which of them run, and switches each on and off. The services of
+the system are listed to look at. A dot on the icon tells that the SSH
+server runs, as nothing else in the system does.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/images/definitions/regular       |   2 +
+ data/catalogs/apps/startupitems/ja.catkeys |  18 +
+ src/apps/Jamfile                           |   1 +
+ src/apps/startupitems/Jamfile              |  16 +
+ src/apps/startupitems/StartupItems.cpp     | 708 +++++++++++++++++++++
+ src/apps/startupitems/StartupItems.rdef    |  30 +
+ 6 files changed, 775 insertions(+)
+ create mode 100644 data/catalogs/apps/startupitems/ja.catkeys
+ create mode 100644 src/apps/startupitems/Jamfile
+ create mode 100644 src/apps/startupitems/StartupItems.cpp
+ create mode 100644 src/apps/startupitems/StartupItems.rdef
+
+diff --git a/build/jam/images/definitions/regular b/build/jam/images/definitions/regular
+index 920d2bbb37..a34da83cc7 100644
+--- a/build/jam/images/definitions/regular
++++ b/build/jam/images/definitions/regular
+@@ -57,6 +57,7 @@ SYSTEM_APPS += [ FFilterByBuildFeatures
+ 	SerialConnect
+ 	SoftwareUpdater
+ 	SoundRecorder
++	StartupItems
+ 	TubeView@ffmpeg
+ ] ;
+ 
+@@ -75,6 +76,7 @@ DESKBAR_APPLICATIONS +=
+ 	SerialConnect
+ 	SoftwareUpdater
+ 	SoundRecorder
++	StartupItems
+ 	TubeView
+ ;
+ 
+diff --git a/data/catalogs/apps/startupitems/ja.catkeys b/data/catalogs/apps/startupitems/ja.catkeys
+new file mode 100644
+index 0000000000..eab2401aa3
+--- /dev/null
++++ b/data/catalogs/apps/startupitems/ja.catkeys
+@@ -0,0 +1,18 @@
++1	japanese	x-vnd.RenkuOS-StartupItems	2834221314
++running	StartupItems		動作中
++StartupItems	System name		起動設定
++Set the clock from the network	StartupItems		ネットワークで時計を合わせる
++not found	StartupItems		見つかりません
++Drop an application here to start it at boot.	StartupItems		アプリをここにドロップすると、次から自動で起動します。
++Open the folder of applications…	StartupItems		自動起動するアプリのフォルダーを開く…
++Starts by itself when checked	StartupItems		チェックが付いているものは自動で起動します
++The icon is in the Deskbar already: click it to see what starts by itself.	StartupItems		アイコンはすでに Deskbar にあります。クリックすると、自動で起動するものを確認できます。
++The setting could not be changed: %error%	StartupItems		設定を変更できませんでした: %error%
++Remove this icon	StartupItems		このアイコンを消す
++No applications added	StartupItems		追加したアプリはありません
++OK	StartupItems		OK
++not running	StartupItems		停止中
++Other computers on the network can now log in to this one, with the user name \"user\" and a key.\n\nPut their public keys into the file config/settings/ssh/authorized_keys in the home folder. A password is not accepted.	StartupItems		ネットワーク上のほかのコンピューターから、ユーザー名「user」と鍵でこのコンピューターにログインできるようになります。\n\nログインする側の公開鍵を、ホームフォルダーの config/settings/ssh/authorized_keys に書いてください。パスワードではログインできません。
++SSH server	StartupItems		SSH サーバー
++Services of the system	StartupItems		システムのサービス
++WhiteGate firewall	StartupItems		WhiteGate（ファイアウォール）
+diff --git a/src/apps/Jamfile b/src/apps/Jamfile
+index aaeaaf00c6..76c3974209 100644
+--- a/src/apps/Jamfile
++++ b/src/apps/Jamfile
+@@ -52,6 +52,7 @@ HaikuSubInclude serialconnect ;
+ HaikuSubInclude showimage ;
+ HaikuSubInclude softwareupdater ;
+ HaikuSubInclude soundrecorder ;
++HaikuSubInclude startupitems ;
+ HaikuSubInclude stylededit ;
+ HaikuSubInclude sudoku ;
+ HaikuSubInclude switcher ;
+diff --git a/src/apps/startupitems/Jamfile b/src/apps/startupitems/Jamfile
+new file mode 100644
+index 0000000000..8545e3ba29
+--- /dev/null
++++ b/src/apps/startupitems/Jamfile
+@@ -0,0 +1,16 @@
++SubDir HAIKU_TOP src apps startupitems ;
++
++UsePublicHeaders [ FDirName add-ons network_settings ] ;
++UsePrivateHeaders app ;
++
++Application StartupItems :
++	StartupItems.cpp
++	: be bnetapi localestub [ TargetLibsupc++ ]
++	: StartupItems.rdef
++;
++
++DoCatalogs StartupItems :
++	x-vnd.RenkuOS-StartupItems
++	:
++	StartupItems.cpp
++;
+diff --git a/src/apps/startupitems/StartupItems.cpp b/src/apps/startupitems/StartupItems.cpp
+new file mode 100644
+index 0000000000..ccdd25ce39
+--- /dev/null
++++ b/src/apps/startupitems/StartupItems.cpp
+@@ -0,0 +1,708 @@
++/*
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ */
++
++
++/*!	An icon in the Deskbar whose menu tells what starts by itself, whether it
++	runs at the moment, and lets one switch it on and off.
++*/
++
++
++#include <Alert.h>
++#include <AppFileInfo.h>
++#include <Application.h>
++#include <Bitmap.h>
++#include <Catalog.h>
++#include <Deskbar.h>
++#include <Directory.h>
++#include <Entry.h>
++#include <File.h>
++#include <FindDirectory.h>
++#include <MenuItem.h>
++#include <MessageRunner.h>
++#include <NodeInfo.h>
++#include <Path.h>
++#include <PopUpMenu.h>
++#include <Roster.h>
++#include <String.h>
++#include <StringList.h>
++#include <SymLink.h>
++#include <View.h>
++
++#include <LaunchRoster.h>
++#include <NetworkSettings.h>
++
++#include <math.h>
++#include <new>
++#include <stdlib.h>
++#include <string.h>
++
++
++#undef B_TRANSLATION_CONTEXT
++#define B_TRANSLATION_CONTEXT "StartupItems"
++
++
++using namespace BNetworkKit;
++
++
++static const char* kSignature = "application/x-vnd.RenkuOS-StartupItems";
++static const char* kItemName = "StartupItems";
++static const char* kTrackerSignature = "application/x-vnd.Be-TRAK";
++
++// What UserBootscript opens, and where this keeps what it should not open.
++static const char* kLaunchFolder = "boot/launch";
++static const char* kDisabledFolder = "boot/launch disabled";
++
++static const char* kSSHServer = "/boot/system/bin/sshd";
++
++// WhiteGate, a firewall: its launch jobs run only if this file exists.
++static const char* kWhiteGateSignature = "application/x-vnd.WhiteGate";
++static const char* kWhiteGateFolder = "/boot/system/settings/whitegate";
++static const char* kWhiteGateMarker
++	= "/boot/system/settings/whitegate/autostart";
++static const char* kWhiteGatePort = "WhiteGate daemon";
++
++static const uint32 kMsgPoll = 'poll';
++static const uint32 kMsgToggleSSH = 'tssh';
++static const uint32 kMsgToggleClock = 'tclk';
++static const uint32 kMsgToggleWhiteGate = 'twgt';
++static const uint32 kMsgToggleItem = 'titm';
++static const uint32 kMsgOpenFolder = 'opnf';
++
++static const bigtime_t kPollInterval = 5000000;
++
++
++extern "C" _EXPORT BView* instantiate_deskbar_item(float maxWidth,
++	float maxHeight);
++
++
++// #pragma mark - state
++
++
++static status_t
++get_folder(const char* name, BPath& path)
++{
++	status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
++	if (status == B_OK)
++		status = path.Append(name);
++	if (status == B_OK)
++		status = create_directory(path.Path(), 0755);
++	return status;
++}
++
++
++static bool
++is_ssh_running()
++{
++	int32 cookie = 0;
++	team_info info;
++	while (get_next_team_info(&cookie, &info) == B_OK) {
++		// net_server starts it with its whole path
++		size_t length = strlen(kSSHServer);
++		if (strncmp(info.args, kSSHServer, length) == 0
++			&& (info.args[length] == '\0' || info.args[length] == ' ')) {
++			return true;
++		}
++	}
++	return false;
++}
++
++
++static bool
++is_ssh_enabled()
++{
++	BNetworkSettings settings;
++	BMessage service;
++	return settings.GetService("ssh", service) == B_OK
++		&& BNetworkServiceSettings(service).IsEnabled();
++}
++
++
++static status_t
++set_ssh_enabled(bool enable)
++{
++	// net_server watches the file, and starts or stops the server
++	BNetworkSettings settings;
++	if (!enable)
++		return settings.RemoveService("ssh");
++
++	BNetworkServiceSettings service;
++	service.SetName("ssh");
++	service.SetStandAlone(true);
++	service.AddArgument(kSSHServer);
++	service.AddArgument("-D");
++
++	BMessage message;
++	status_t status = service.GetMessage(message);
++	if (status == B_OK)
++		status = settings.AddService(message);
++	return status;
++}
++
++
++static status_t
++get_clock_settings(BPath& path, BMessage& settings)
++{
++	// of the Time preferences
++	status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
++	if (status == B_OK)
++		status = path.Append("networktime settings");
++	if (status != B_OK)
++		return status;
++
++	BFile file;
++	status = file.SetTo(path.Path(), B_READ_ONLY);
++	if (status == B_OK)
++		status = settings.Unflatten(&file);
++	return status;
++}
++
++
++static status_t
++set_clock_enabled(bool enable)
++{
++	BPath path;
++	BMessage settings;
++	status_t status = get_clock_settings(path, settings);
++	if (status == B_OK)
++		status = settings.SetBool("synchronize at boot", enable);
++	if (status != B_OK)
++		return status;
++
++	BFile file;
++	status = file.SetTo(path.Path(),
++		B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
++	if (status == B_OK)
++		status = settings.Flatten(&file);
++	return status;
++}
++
++
++static status_t
++set_whitegate_enabled(bool enable)
++{
++	// takes effect at the next boot
++	if (!enable) {
++		status_t status = BEntry(kWhiteGateMarker).Remove();
++		return status == B_ENTRY_NOT_FOUND ? B_OK : status;
++	}
++
++	status_t status = create_directory(kWhiteGateFolder, 0700);
++	if (status != B_OK)
++		return status;
++	return BFile(kWhiteGateMarker, B_WRITE_ONLY | B_CREATE_FILE).InitCheck();
++}
++
++
++static BString
++state_label(const char* name, bool running)
++{
++	BString label(name);
++	label << "  —  "
++		<< (running ? B_TRANSLATE("running") : B_TRANSLATE("not running"));
++	return label;
++}
++
++
++static BBitmap*
++load_icon(int32 size)
++{
++	entry_ref ref;
++	if (be_roster->FindApp(kSignature, &ref) != B_OK)
++		return NULL;
++
++	BFile file(&ref, B_READ_ONLY);
++	BAppFileInfo info(&file);
++	BBitmap* icon = new(std::nothrow) BBitmap(BRect(0, 0, size - 1, size - 1),
++		B_RGBA32);
++	if (icon != NULL && info.GetIcon(icon, (icon_size)size) != B_OK) {
++		delete icon;
++		icon = NULL;
++	}
++	return icon;
++}
++
++
++// #pragma mark - StartupItemsView
++
++
++class StartupItemsView : public BView {
++public:
++								StartupItemsView(BRect frame);
++								StartupItemsView(BMessage* archive);
++	virtual						~StartupItemsView();
++
++	static	BArchivable*		Instantiate(BMessage* archive);
++	virtual	status_t			Archive(BMessage* archive,
++									bool deep = true) const;
++
++	virtual	void				AttachedToWindow();
++	virtual	void				DetachedFromWindow();
++	virtual	void				Draw(BRect updateRect);
++	virtual	void				MouseDown(BPoint where);
++	virtual	void				MessageReceived(BMessage* message);
++
++private:
++			void				_Update();
++			void				_AddFolder(BMenu* menu, const char* folder,
++									bool enabled);
++			BMenu*				_CreateServicesMenu();
++			void				_AddDropped(const BMessage* message);
++			void				_ToggleItem(const BMessage* message);
++			void				_Check(status_t status);
++
++private:
++			BBitmap*			fIcon;
++			BMessageRunner*		fRunner;
++			bool				fSSHRunning;
++};
++
++
++StartupItemsView::StartupItemsView(BRect frame)
++	:
++	BView(frame, kItemName, B_FOLLOW_NONE, B_WILL_DRAW),
++	fIcon(NULL),
++	fRunner(NULL),
++	fSSHRunning(false)
++{
++}
++
++
++StartupItemsView::StartupItemsView(BMessage* archive)
++	:
++	BView(archive),
++	fIcon(NULL),
++	fRunner(NULL),
++	fSSHRunning(false)
++{
++}
++
++
++StartupItemsView::~StartupItemsView()
++{
++	delete fRunner;
++	delete fIcon;
++}
++
++
++BArchivable*
++StartupItemsView::Instantiate(BMessage* archive)
++{
++	if (!validate_instantiation(archive, "StartupItemsView"))
++		return NULL;
++	return new(std::nothrow) StartupItemsView(archive);
++}
++
++
++status_t
++StartupItemsView::Archive(BMessage* archive, bool deep) const
++{
++	status_t status = BView::Archive(archive, deep);
++	if (status == B_OK)
++		status = archive->AddString("add_on", kSignature);
++	if (status == B_OK)
++		status = archive->AddString("class", "StartupItemsView");
++	return status;
++}
++
++
++void
++StartupItemsView::AttachedToWindow()
++{
++	BView::AttachedToWindow();
++	AdoptParentColors();
++
++	delete fIcon;
++	fIcon = load_icon(Bounds().IntegerHeight() + 1);
++
++	BMessage poll(kMsgPoll);
++	delete fRunner;
++	fRunner = new(std::nothrow) BMessageRunner(BMessenger(this), &poll,
++		kPollInterval);
++
++	fSSHRunning = is_ssh_running();
++	_Update();
++}
++
++
++void
++StartupItemsView::DetachedFromWindow()
++{
++	delete fRunner;
++	fRunner = NULL;
++	BView::DetachedFromWindow();
++}
++
++
++void
++StartupItemsView::Draw(BRect updateRect)
++{
++	SetDrawingMode(B_OP_ALPHA);
++	SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
++	if (fIcon != NULL)
++		DrawBitmap(fIcon, B_ORIGIN);
++
++	if (fSSHRunning) {
++		// others can log in: worth seeing without opening the menu
++		float radius = floorf(Bounds().Height() / 5);
++		BPoint center(Bounds().right - radius - 1,
++			Bounds().bottom - radius - 1);
++		SetHighColor(0, 0, 0, 160);
++		FillEllipse(center, radius + 1, radius + 1);
++		SetHighColor(240, 144, 16);
++		FillEllipse(center, radius, radius);
++	}
++}
++
++
++void
++StartupItemsView::MouseDown(BPoint where)
++{
++	BPopUpMenu* menu = new BPopUpMenu("startup items", false, false);
++	menu->SetFont(be_plain_font);
++
++	BMenuItem* title = new BMenuItem(
++		B_TRANSLATE("Starts by itself when checked"), NULL);
++	title->SetEnabled(false);
++	menu->AddItem(title);
++	menu->AddSeparatorItem();
++
++	bool enabled = is_ssh_enabled();
++	BMessage* message = new BMessage(kMsgToggleSSH);
++	message->AddBool("enable", !enabled);
++	BMenuItem* item = new BMenuItem(state_label(
++		B_TRANSLATE("SSH server"), is_ssh_running()), message);
++	item->SetMarked(enabled);
++	menu->AddItem(item);
++
++	BPath path;
++	BMessage clock;
++	bool known = get_clock_settings(path, clock) == B_OK;
++	enabled = known && clock.GetBool("synchronize at boot", true);
++	message = new BMessage(kMsgToggleClock);
++	message->AddBool("enable", !enabled);
++	item = new BMenuItem(B_TRANSLATE("Set the clock from the network"),
++		message);
++	item->SetMarked(enabled);
++	item->SetEnabled(known);
++	menu->AddItem(item);
++
++	entry_ref whiteGate;
++	if (be_roster->FindApp(kWhiteGateSignature, &whiteGate) == B_OK) {
++		enabled = BEntry(kWhiteGateMarker).Exists();
++		message = new BMessage(kMsgToggleWhiteGate);
++		message->AddBool("enable", !enabled);
++		item = new BMenuItem(state_label(B_TRANSLATE("WhiteGate firewall"),
++			find_port(kWhiteGatePort) >= 0), message);
++		item->SetMarked(enabled);
++		menu->AddItem(item);
++	}
++
++	menu->AddSeparatorItem();
++	int32 count = menu->CountItems();
++	_AddFolder(menu, kLaunchFolder, true);
++	_AddFolder(menu, kDisabledFolder, false);
++	if (menu->CountItems() == count) {
++		item = new BMenuItem(B_TRANSLATE("No applications added"), NULL);
++		item->SetEnabled(false);
++		menu->AddItem(item);
++	}
++	menu->AddItem(new BMenuItem(
++		B_TRANSLATE("Open the folder of applications" B_UTF8_ELLIPSIS),
++		new BMessage(kMsgOpenFolder)));
++
++	menu->AddSeparatorItem();
++	menu->AddItem(_CreateServicesMenu());
++
++	menu->AddSeparatorItem();
++	menu->AddItem(new BMenuItem(B_TRANSLATE("Remove this icon"),
++		new BMessage(B_QUIT_REQUESTED)));
++
++	menu->SetTargetForItems(this);
++	ConvertToScreen(&where);
++	menu->Go(where, true, true, BRect(where.x - 2, where.y - 2, where.x + 2,
++		where.y + 2), true);
++}
++
++
++void
++StartupItemsView::MessageReceived(BMessage* message)
++{
++	if (message->WasDropped() && message->HasRef("refs")) {
++		_AddDropped(message);
++		return;
++	}
++
++	switch (message->what) {
++		case kMsgPoll:
++		{
++			bool running = is_ssh_running();
++			if (running != fSSHRunning) {
++				fSSHRunning = running;
++				_Update();
++			}
++			break;
++		}
++
++		case kMsgToggleSSH:
++		{
++			bool enable = message->GetBool("enable", false);
++			status_t status = set_ssh_enabled(enable);
++			_Check(status);
++			if (status == B_OK && enable) {
++				BAlert* alert = new BAlert(B_TRANSLATE("SSH server"),
++					B_TRANSLATE("Other computers on the network can now log "
++						"in to this one, with the user name \"user\" and a "
++						"key.\n\nPut their public keys into the file "
++						"config/settings/ssh/authorized_keys in the home "
++						"folder. A password is not accepted."),
++					B_TRANSLATE("OK"));
++				alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
++				alert->Go(NULL);
++			}
++			break;
++		}
++
++		case kMsgToggleClock:
++			_Check(set_clock_enabled(message->GetBool("enable", false)));
++			break;
++
++		case kMsgToggleWhiteGate:
++			_Check(set_whitegate_enabled(message->GetBool("enable", false)));
++			break;
++
++		case kMsgToggleItem:
++			_ToggleItem(message);
++			break;
++
++		case kMsgOpenFolder:
++		{
++			BPath path;
++			entry_ref ref;
++			status_t status = get_folder(kLaunchFolder, path);
++			if (status == B_OK)
++				status = get_ref_for_path(path.Path(), &ref);
++			if (status == B_OK) {
++				BMessage open(B_REFS_RECEIVED);
++				open.AddRef("refs", &ref);
++				status = BMessenger(kTrackerSignature).SendMessage(&open);
++			}
++			_Check(status);
++			break;
++		}
++
++		case B_QUIT_REQUESTED:
++		{
++			BDeskbar deskbar;
++			deskbar.RemoveItem(kItemName);
++			break;
++		}
++
++		default:
++			BView::MessageReceived(message);
++			break;
++	}
++}
++
++
++void
++StartupItemsView::_Update()
++{
++	BString tip(B_TRANSLATE_SYSTEM_NAME("StartupItems"));
++	tip << "\n" << state_label(B_TRANSLATE("SSH server"), fSSHRunning);
++	tip << "\n" << B_TRANSLATE("Drop an application here to start it at boot.");
++	SetToolTip(tip.String());
++	Invalidate();
++}
++
++
++void
++StartupItemsView::_AddFolder(BMenu* menu, const char* folder, bool enabled)
++{
++	BPath path;
++	if (get_folder(folder, path) != B_OK)
++		return;
++
++	BDirectory directory(path.Path());
++	BEntry entry;
++	while (directory.GetNextEntry(&entry) == B_OK) {
++		char name[B_FILE_NAME_LENGTH];
++		if (entry.GetName(name) != B_OK)
++			continue;
++
++		BMessage* message = new BMessage(kMsgToggleItem);
++		message->AddString("name", name);
++		message->AddBool("enable", !enabled);
++
++		BString label(name);
++		BEntry target(&directory, name, true);
++		entry_ref ref;
++		if (!target.Exists()) {
++			label << "  —  " << B_TRANSLATE("not found");
++		} else if (target.GetRef(&ref) == B_OK) {
++			// documents and scripts do not keep running
++			BNode node(&ref);
++			char type[B_MIME_TYPE_LENGTH];
++			if (BNodeInfo(&node).GetType(type) == B_OK
++				&& strcmp(type, B_APP_MIME_TYPE) == 0) {
++				label = state_label(name, be_roster->IsRunning(&ref));
++			}
++		}
++
++		BMenuItem* item = new BMenuItem(label, message);
++		item->SetMarked(enabled);
++		menu->AddItem(item);
++	}
++}
++
++
++/*!	The system's own services, to look at only: without most of them, the
++	system does not work.
++*/
++BMenu*
++StartupItemsView::_CreateServicesMenu()
++{
++	BMenu* menu = new BMenu(B_TRANSLATE("Services of the system"));
++	menu->SetFont(be_plain_font);
++
++	BLaunchRoster roster;
++	BStringList jobs;
++	roster.GetJobs(NULL, jobs);
++	jobs.Sort();
++
++	for (int32 i = 0; i < jobs.CountStrings(); i++) {
++		BMessage info;
++		if (roster.GetJobInfo(jobs.StringAt(i), info) != B_OK
++			|| !info.GetBool("service", false)) {
++			continue;
++		}
++
++		BString name(jobs.StringAt(i));
++		int32 dash = name.FindFirst('-', strlen("x-vnd."));
++		if (name.StartsWith("x-vnd.") && dash > 0)
++			name.Remove(0, dash + 1);
++		if (name == "trak")
++			name = "Tracker";
++		else if (name == "tskb")
++			name = "Deskbar";
++		else if (name == "post")
++			name = "mail_daemon";
++		else if (name == "psrv")
++			name = "print_server";
++
++		BMenuItem* item = new BMenuItem(
++			state_label(name, info.GetBool("running", false)), NULL);
++		item->SetEnabled(false);
++		menu->AddItem(item);
++	}
++	return menu;
++}
++
++
++void
++StartupItemsView::_AddDropped(const BMessage* message)
++{
++	BPath folder;
++	status_t status = get_folder(kLaunchFolder, folder);
++	BDirectory directory(folder.Path());
++
++	entry_ref ref;
++	for (int32 i = 0; status == B_OK
++			&& message->FindRef("refs", i, &ref) == B_OK; i++) {
++		BPath target(&ref);
++		status = target.InitCheck();
++		if (status == B_OK) {
++			status = directory.CreateSymLink(ref.name, target.Path(), NULL);
++			if (status == B_FILE_EXISTS)
++				status = B_OK;
++		}
++	}
++	_Check(status);
++}
++
++
++void
++StartupItemsView::_ToggleItem(const BMessage* message)
++{
++	bool enable = message->GetBool("enable", false);
++	const char* name = message->GetString("name", "");
++
++	BPath from;
++	BPath to;
++	status_t status = get_folder(enable ? kDisabledFolder : kLaunchFolder,
++		from);
++	if (status == B_OK)
++		status = get_folder(enable ? kLaunchFolder : kDisabledFolder, to);
++	if (status == B_OK) {
++		BEntry entry(from.Path());
++		BDirectory source(from.Path());
++		BDirectory target(to.Path());
++		status = entry.SetTo(&source, name);
++		if (status == B_OK)
++			status = entry.MoveTo(&target);
++	}
++	_Check(status);
++}
++
++
++void
++StartupItemsView::_Check(status_t status)
++{
++	if (status == B_OK)
++		return;
++
++	BString text(B_TRANSLATE("The setting could not be changed: %error%"));
++	text.ReplaceFirst("%error%", strerror(status));
++	BAlert* alert = new BAlert(B_TRANSLATE_SYSTEM_NAME("StartupItems"), text,
++		B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, B_STOP_ALERT);
++	alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
++	alert->Go(NULL);
++}
++
++
++// #pragma mark - application
++
++
++BView*
++instantiate_deskbar_item(float maxWidth, float maxHeight)
++{
++	return new StartupItemsView(BRect(0, 0, maxHeight - 1, maxHeight - 1));
++}
++
++
++class StartupItems : public BApplication {
++public:
++	StartupItems()
++		:
++		BApplication(kSignature)
++	{
++	}
++
++	virtual void ReadyToRun()
++	{
++		BDeskbar deskbar;
++		if (deskbar.HasItem(kItemName)) {
++			BAlert* alert = new BAlert(B_TRANSLATE_SYSTEM_NAME("StartupItems"),
++				B_TRANSLATE("The icon is in the Deskbar already: click it to "
++					"see what starts by itself."),
++				B_TRANSLATE("OK"));
++			alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
++			alert->Go();
++		} else {
++			app_info info;
++			if (GetAppInfo(&info) == B_OK)
++				deskbar.AddItem(&info.ref);
++		}
++		Quit();
++	}
++};
++
++
++int
++main()
++{
++	StartupItems app;
++	app.Run();
++	return 0;
++}
+diff --git a/src/apps/startupitems/StartupItems.rdef b/src/apps/startupitems/StartupItems.rdef
+new file mode 100644
+index 0000000000..05f120efa0
+--- /dev/null
++++ b/src/apps/startupitems/StartupItems.rdef
+@@ -0,0 +1,30 @@
++/*
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ */
++
++resource app_signature "application/x-vnd.RenkuOS-StartupItems";
++
++resource app_name_catalog_entry "x-vnd.RenkuOS-StartupItems:System name:StartupItems";
++
++resource app_flags B_SINGLE_LAUNCH;
++
++resource app_version {
++	major  = 1,
++	middle = 0,
++	minor  = 0,
++	variety = B_APPV_FINAL,
++	internal = 0,
++	short_info = "StartupItems",
++	long_info = "Shows and sets what starts by itself."
++};
++
++resource vector_icon {
++	$"6E63696603010000005A020006023B00003D4000BD40003B00004A00004A0000"
++	$"0078BEFAFF1450AA01FFFFFFFF0402045D425DBA635DC6B5415EC64F5EB9FD5E"
++	$"254225C6B525BA634126B9FD26C64F2602045C405CB9975CC5E9405CC5E95CB9"
++	$"975C244024C5E924B9974024B99724C5E9240006C2F3BB94C2F3BB94C486BCAF"
++	$"C552C070C56BBE85C538C25CC275C506C423C418C0C6C5F6BD0BC506BEBAC5F6"
++	$"BB5DC418BA2EC070BA48C25CBA15BE85BC8DBB94BAFABCAFBC8DBB940002402E"
++	$"402E402E403F403F403F030A000100000A010101000A02020203100117862204"
++};
+-- 
+2.53.0
+

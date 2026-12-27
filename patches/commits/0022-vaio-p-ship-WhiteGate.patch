@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 21:07:32 +0900
+Subject: [PATCH 22/22] vaio-p: ship WhiteGate
+
+The 32-bit package of WhiteGate 0.3.3, a firewall that asks before a
+program connects, with GLib and JSON-GLib from HaikuPorts. It starts
+only when it is opened, or at boot once the person chooses so.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/DefaultBuildProfiles | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/build/jam/DefaultBuildProfiles b/build/jam/DefaultBuildProfiles
+index 13c287de16..e5cfddd599 100644
+--- a/build/jam/DefaultBuildProfiles
++++ b/build/jam/DefaultBuildProfiles
+@@ -371,6 +371,15 @@ rule DefineDefaultBuildProfiles
+ 			SEARCH on $(vaioPChromiumPackages)
+ 				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages ] ;
+ 
++			# WhiteGate, a firewall that asks (github.com/wainohito/whitegate),
++			# and the libraries it needs. It runs only once it is opened.
++			local vaioPWhiteGatePackages =
++				whitegate-0.3.3-1-x86_gcc2.hpkg
++				glib2_x86-2.90.1-9-x86_gcc2.hpkg
++				json_glib_x86-1.10.8-1-x86_gcc2.hpkg ;
++			SEARCH on $(vaioPWhiteGatePackages)
++				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages ] ;
++
+ 			# A newer CA bundle than the x86_gcc2 build-packages snapshot
+ 			# carries (2026_07_16). That snapshot is keyed by the repository
+ 			# definition's checksum, so the version cannot be bumped there;
+@@ -406,6 +415,8 @@ rule DefineDefaultBuildProfiles
+ 					: $(vaioPInputQtFiles) ;
+ 				AddPackageFilesToHaikuImage system packages
+ 					: $(vaioPChromiumPackages) ;
++				AddPackageFilesToHaikuImage system packages
++					: $(vaioPWhiteGatePackages) ;
+ 				AddHaikuImageSystemPackages noto_sans_cjk_jp ;
+ 			} else {
+ 				Echo "vaio-p: skipping the x86_gcc2 package injection,"
+-- 
+2.53.0
+

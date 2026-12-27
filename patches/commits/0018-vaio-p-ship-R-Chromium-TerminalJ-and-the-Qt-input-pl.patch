@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:00:42 +0900
+Subject: [PATCH 18/22] vaio-p: ship R Chromium, TerminalJ+ and the Qt input
+ plugins
+
+R Chromium 114.0.5735.199-38 with nss_x86 3.134, nspr_x86, libuuid and
+the sqlite_x86 3.54.1 that nss_x86 needs, TerminalJ+ 1.0.0-2, the
+current builds of WebPositive's video packages, and the Qt 6 and Qt 5
+plugins with inline input in ~/Desktop/Mozc-Qt. The image grows to
+1000 MB.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/DefaultBuildProfiles | 54 ++++++++++++++++++++++++++++------
+ 1 file changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/build/jam/DefaultBuildProfiles b/build/jam/DefaultBuildProfiles
+index fbbfc8a976..13c287de16 100644
+--- a/build/jam/DefaultBuildProfiles
++++ b/build/jam/DefaultBuildProfiles
+@@ -177,6 +177,10 @@ rule DefineDefaultBuildProfiles
+ 			if $(DEBUG) != 0 {
+ 				HAIKU_IMAGE_SIZE ?= 850 ;
+ 			}
++			if x86_gcc2 in $(HAIKU_PACKAGING_ARCHS) {
++				# R Chromium and Japanese input (below) do not fit in 650 MB
++				HAIKU_IMAGE_SIZE ?= 1000 ;
++			}
+ 			HAIKU_IMAGE_SIZE ?= 650 ;
+ 			HAIKU_NIGHTLY_BUILD = 1 ;
+ 
+@@ -228,7 +232,8 @@ rule DefineDefaultBuildProfiles
+ 					libiconv_x86@secondary_x86
+ 					ncurses6_x86@secondary_x86
+ 					openssl3_x86@secondary_x86
+-					sqlite_x86@secondary_x86
++					# sqlite_x86 is injected below, in a newer version than
++					# the repository's: nss_x86 for R Chromium needs it.
+ 					zlib_x86@secondary_x86
+ 					zstd_x86@secondary_x86
+ 				}@
+@@ -311,10 +316,10 @@ rule DefineDefaultBuildProfiles
+ 			# -22 and the repository's -2 is not added beside it, and the
+ 			# add-on's FFmpeg libraries are pulled in from the repository.
+ 			local vaioPVideoPackages =
+-				haikuwebkit_x86-1.9.19-22-x86_gcc2.hpkg
+-				msvdx_media_x86-1.0.0-1-x86_gcc2.hpkg
+-				msvdx_firmware-0.30-1-any.hpkg
+-				webpositive_hwvideo-1.0.0-1-x86_gcc2.hpkg ;
++				haikuwebkit_x86-1.9.19-30-x86_gcc2.hpkg
++				msvdx_media_x86-1.0.0-4-x86_gcc2.hpkg
++				msvdx_firmware-0.30-2-any.hpkg
++				webpositive_hwvideo-1.0.0-2-x86_gcc2.hpkg ;
+ 			SEARCH on $(vaioPVideoPackages)
+ 				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages ] ;
+ 
+@@ -332,14 +337,40 @@ rule DefineDefaultBuildProfiles
+ 			SEARCH on $(vaioPWpaSupplicantPackages)
+ 				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages ] ;
+ 
+-			# Mozc, the Japanese input method (BSD, from the Spritz Depot
+-			# repository, sha256 4a705e756505b8b4854295a70135a8dcd436fc6f85ac
+-			# 87aa20fcfb248349152d).
++			# Japanese input, built for this x86_gcc2 hybrid: Mozc (BSD, from
++			# wainohito/mozc, release renkuos-3.35.6354-4) and TerminalJ+ (MIT,
++			# from wainohito/terminalj-plus), a Terminal with inline input.
+ 			local vaioPInputPackages =
+-				mozc-3.35.6354-4-x86_gcc2.hpkg ;
++				mozc-3.35.6354-4-x86_gcc2.hpkg
++				terminalj_plus-1.0.0-2-x86_gcc2.hpkg ;
+ 			SEARCH on $(vaioPInputPackages)
+ 				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages ] ;
+ 
++			# The Qt 6 and Qt 5 platform plugins with inline input. They are
++			# of use only with Qt installed, which the image does not have, so
++			# they go to ~/Desktop/Mozc-Qt with an installer.
++			local vaioPInputQtFiles =
++				qt6_base_x86-6.10.3.2-1-x86_gcc2.hpkg
++				qthaikuplugins_x86-5.15.16.0.3-1-x86_gcc2.hpkg
++				<mozc-qt>install
++				<mozc-qt>README.txt ;
++			SEARCH on $(vaioPInputQtFiles)
++				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages mozc-qt ] ;
++
++			# R Chromium (rainygirl's Chromium 114 for x86_gcc2, from
++			# pkgman.rainygirl.com) and the HaikuPorts packages it needs.
++			# nss_x86 needs a newer sqlite_x86 than the repository this image
++			# is built from has; given here, everything is resolved against it.
++			local vaioPChromiumPackages =
++				rchromium_x86-114.0.5735.199-38-x86_gcc2.hpkg
++				nss_x86-3.134-1-x86_gcc2.hpkg
++				nspr_x86-4.39-1-x86_gcc2.hpkg
++				libexecinfo_x86-1.1-6-x86_gcc2.hpkg
++				util_linux_x86_libuuid-2.34-5-x86_gcc2.hpkg
++				sqlite_x86-3.54.1.0-1-x86_gcc2.hpkg ;
++			SEARCH on $(vaioPChromiumPackages)
++				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages ] ;
++
+ 			# A newer CA bundle than the x86_gcc2 build-packages snapshot
+ 			# carries (2026_07_16). That snapshot is keyed by the repository
+ 			# definition's checksum, so the version cannot be bumped there;
+@@ -371,6 +402,11 @@ rule DefineDefaultBuildProfiles
+ 					: $(vaioPCaRootPackages) ;
+ 				AddPackageFilesToHaikuImage system packages
+ 					: $(vaioPInputPackages) ;
++				AddFilesToHaikuImage home Desktop Mozc-Qt
++					: $(vaioPInputQtFiles) ;
++				AddPackageFilesToHaikuImage system packages
++					: $(vaioPChromiumPackages) ;
++				AddHaikuImageSystemPackages noto_sans_cjk_jp ;
+ 			} else {
+ 				Echo "vaio-p: skipping the x86_gcc2 package injection,"
+ 					"HAIKU_PACKAGING_ARCHS is $(HAIKU_PACKAGING_ARCHS)" ;
+-- 
+2.53.0
+

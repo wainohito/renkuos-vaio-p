@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:24:43 +0900
+Subject: [PATCH 10/22] build: use KDEBUG_LEVEL 1 for the 32-bit nightly image
+
+The checks of level 2 in every lock and allocation are expensive on an
+Atom Z520.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/DefaultBuildProfiles | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/build/jam/DefaultBuildProfiles b/build/jam/DefaultBuildProfiles
+index 368c32174f..960eb73d99 100644
+--- a/build/jam/DefaultBuildProfiles
++++ b/build/jam/DefaultBuildProfiles
+@@ -180,9 +180,10 @@ rule DefineDefaultBuildProfiles
+ 			HAIKU_IMAGE_SIZE ?= 650 ;
+ 			HAIKU_NIGHTLY_BUILD = 1 ;
+ 
+-			# The arm64 nightlies are the user-facing RenkuOS images: build them
+-			# without the costly KDEBUG_LEVEL 2 checks, like a Haiku release.
+-			if $(HAIKU_PACKAGING_ARCHS[1]) = arm64 {
++			# The arm64 nightlies are the user-facing RenkuOS images, and the
++			# 32-bit ones are for the slow VAIO P: build them without the costly
++			# KDEBUG_LEVEL 2 checks, like a Haiku release.
++			if $(HAIKU_PACKAGING_ARCHS[1]) in arm64 x86_gcc2 {
+ 				HAIKU_KDEBUG_LEVEL ?= 1 ;
+ 			}
+ 
+-- 
+2.53.0
+

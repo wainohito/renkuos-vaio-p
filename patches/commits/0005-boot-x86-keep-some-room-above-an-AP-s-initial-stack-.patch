@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:44:02 +0900
+Subject: [PATCH 05/22] boot/x86: keep some room above an AP's initial stack
+ pointer
+
+-mincoming-stack-boundary=2 makes gcc realign the stack in
+smp_start_kernel(), whose prologue reads above the return address. That
+was the page after the stack, so the second CPU triple faulted.
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ src/system/boot/platform/bios_ia32/smp.cpp | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/src/system/boot/platform/bios_ia32/smp.cpp b/src/system/boot/platform/bios_ia32/smp.cpp
+index b13d7dd8f6..b11ccd54ed 100644
+--- a/src/system/boot/platform/bios_ia32/smp.cpp
++++ b/src/system/boot/platform/bios_ia32/smp.cpp
+@@ -485,6 +485,14 @@ static const uint32 kTrampolineCode  = 0x9f000;
+ static const uint32 kTrampolineStack = 0x9e000;
+ #endif
+ 
++// Words kept at the top of an AP's kernel stack. The trampoline "returns" into
++// the entry function, whose address is the lowest of them. The ones above it
++// have to exist: when the compiler realigns the stack in the function's
++// prologue, it copies the return address and thus reads above the initial stack
++// pointer. With the address in the very last word that was the next, unmapped
++// page, and the AP triple faulted.
++static const uint32 kApStackReserve = 4;
++
+ // Written by the trampoline once it reaches 32-bit protected mode; lets the
+ // BSP tell "already parked, just hand over the page directory" from "never
+ // started, run the whole INIT/SIPI sequence".
+@@ -1476,7 +1484,7 @@ smp_boot_other_cpus(void (*entryFunc)(void))
+ 			KERNEL_STACK_SIZE);
+ 		tempStack = (finalStack
+ 			+ (KERNEL_STACK_SIZE + KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE)
+-				/ sizeof(uint32)) - 1;
++				/ sizeof(uint32)) - kApStackReserve;
+ 		*tempStack = (uint32)entryFunc;
+ 
+ 		// Where bounded startup applies, run the whole INIT/SIPI/wait
+@@ -1504,7 +1512,8 @@ smp_boot_other_cpus(void (*entryFunc)(void))
+ 
+ 			tempStack = (uint32 *)(trampolineStack + B_PAGE_SIZE - 4);
+ 			*tempStack = ((uint32)finalStack) + KERNEL_STACK_SIZE
+-				+ KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE - sizeof(uint32);
++				+ KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE
++					- kApStackReserve * sizeof(uint32);
+ 			tempStack--;
+ 			*tempStack = x86_read_cr3() & 0xfffff000;
+ 
+@@ -1532,7 +1541,8 @@ smp_boot_other_cpus(void (*entryFunc)(void))
+ 			tempStack = (uint32 *)(trampolineStack + B_PAGE_SIZE - 4);
+ 			// final location of the stack
+ 			*tempStack = ((uint32)finalStack) + KERNEL_STACK_SIZE
+-				+ KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE - sizeof(uint32);
++				+ KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE
++					- kApStackReserve * sizeof(uint32);
+ 			tempStack--;
+ 			// page dir
+ 			*tempStack = x86_read_cr3() & 0xfffff000;
+-- 
+2.53.0
+

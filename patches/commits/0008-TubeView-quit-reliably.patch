@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:01:36 +0900
+Subject: [PATCH 08/22] TubeView: quit reliably
+
+The window told the application to quit while it was still there, so the
+application sent it back to the window, which was gone by then.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ src/apps/tubeview/TubeView.cpp | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/apps/tubeview/TubeView.cpp b/src/apps/tubeview/TubeView.cpp
+index aac9d830b8..995e682059 100644
+--- a/src/apps/tubeview/TubeView.cpp
++++ b/src/apps/tubeview/TubeView.cpp
+@@ -47,6 +47,9 @@ static const char* kSignature = "application/x-vnd.RenkuOS-TubeView";
+ static const float kPictureWidth = 112;
+ static const float kPictureHeight = 63;
+ 
++// the window's thread, once the window is about to go
++static std::atomic<thread_id> sClosingThread(-1);
++
+ enum {
+ 	kMsgSearch = 'srch',
+ 	kMsgChosen = 'chos',
+@@ -941,6 +944,7 @@ public:
+ 				fPlayback->PostMessage(B_QUIT_REQUESTED);
+ 				fVideo->SetPlayback(NULL);
+ 				fHelper.reset();
++				sClosingThread = Thread();
+ 				be_app->PostMessage(B_QUIT_REQUESTED);
+ 				Quit();
+ 				break;
+@@ -1347,9 +1351,15 @@ public:
+ 	/*!	The window asks for it once it is done. */
+ 	virtual bool QuitRequested()
+ 	{
+-		if (CountWindows() == 0)
++		thread_id closing = sClosingThread;
++		if (closing >= 0) {
++			status_t status;
++			wait_for_thread(closing, &status);
+ 			return true;
++		}
+ 		BWindow* window = WindowAt(0);
++		if (window == NULL)
++			return true;
+ 		window->PostMessage(B_QUIT_REQUESTED);
+ 		return false;
+ 	}
+-- 
+2.53.0
+

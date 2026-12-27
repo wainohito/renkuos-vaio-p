@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:37:11 +0900
+Subject: [PATCH 20/22] vaio-p: do not start sshd by itself
+
+Two places started it: a launch job of the VAIO P patch set and the
+network services file. Nobody who installs the image expects a server
+to listen, so drop the job and comment the service out, like telnet and
+ftp. "SSH server" in the Network preferences switches it on.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ data/launch/system             | 26 --------------------------
+ data/settings/network/services |  8 ++++----
+ 2 files changed, 4 insertions(+), 30 deletions(-)
+
+diff --git a/data/launch/system b/data/launch/system
+index 4019cb8fda..d98c711fce 100644
+--- a/data/launch/system
++++ b/data/launch/system
+@@ -71,29 +71,3 @@ job x-vnd.Haiku-cddb_lookup {
+ job x-vnd.Haiku-autologin {
+ 	launch /system/bin/autologin
+ }
+-
+-# RenkuOS vaio-p: HaikuPorts' x86 openssh package ships sshd and a
+-# post-install host-key generator (post-install/sshd_keymaker.sh), but no
+-# launch job of its own -- unlike arm64, which has none of this from
+-# HaikuPorts at all and had to add both (see arm64 port's
+-# 0016-arm64-openssh.patch). Without this job, sshd is simply never
+-# started: launch_roster never lists it, nothing listens on port 22, and
+-# the only way in is starting it by hand from a Terminal session reached
+-# some other way -- confirmed directly on this hardware.
+-#
+-# The key-generation step and the sshd exec are combined into one shell
+-# command (rather than a separate boot script run first) so launch_daemon
+-# only ever sees the one process it's actually supposed to keep running;
+-# sshd_keymaker.sh is idempotent (skips any key file that already exists),
+-# so running it again on every boot is harmless.
+-service x-vnd.Haiku-sshd {
+-	# Calls ssh-keygen -A directly instead of post-install/sshd_keymaker.sh:
+-	# that script's _progress() posts a desktop notification on every key it
+-	# generates, and with launch_daemon's own restart-throttle (still not a
+-	# full fix -- see 0032 upstream of the arm64 port) this job can relaunch
+-	# repeatedly, stacking up duplicate "Generating ssh keys" notifications
+-	# even though the keys only need generating once. ssh-keygen -A is the
+-	# same idempotent operation the script wraps (skips any key that already
+-	# exists) but silent, so repeated launches of this job never notify.
+-	launch /bin/sh -c "mkdir -p /boot/system/settings/ssh; [ -f /boot/system/settings/ssh/sshd_config ] || cp /boot/system/data/openssh/sshd_config.default /boot/system/settings/ssh/sshd_config; [ -f /boot/system/settings/ssh/ssh_config ] || cp /boot/system/data/openssh/ssh_config.default /boot/system/settings/ssh/ssh_config; /boot/system/bin/ssh-keygen -A >/dev/null 2>&1; exec /boot/system/bin/sshd -D"
+-}
+diff --git a/data/settings/network/services b/data/settings/network/services
+index cd92d23354..6047a82249 100644
+--- a/data/settings/network/services
++++ b/data/settings/network/services
+@@ -6,7 +6,7 @@
+ #	launch	ftpd
+ #}
+ 
+-service ssh {
+-	launch	/boot/system/bin/sshd -D
+-	stand_alone
+-}
++#service ssh {
++#	launch	/boot/system/bin/sshd -D
++#	stand_alone
++#}
+-- 
+2.53.0
+

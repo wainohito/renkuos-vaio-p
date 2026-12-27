@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:20:08 +0900
+Subject: [PATCH 12/22] vaio-p: set clock and time zone by themselves, ship
+ Mozc
+
+A machine with an empty CMOS battery starts in 2009, and every HTTPS
+connection fails until the clock is right. The job that synchronizes the
+clock did not run before the Time preferences had been opened once, even
+though synchronizing is on by default. Run it without the settings file,
+too.
+
+Choosing Japanese in the first boot prompt now sets the time zone to
+Asia/Tokyo, unless another one has been set before.
+
+Add the Japanese input method Mozc to the image.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/DefaultBuildProfiles                | 10 ++++
+ data/launch/user                              |  8 ++-
+ src/apps/firstbootprompt/BootPrompt.cpp       | 18 ++++++-
+ src/apps/firstbootprompt/BootPrompt.h         |  6 +++
+ src/apps/firstbootprompt/BootPromptWindow.cpp | 51 +++++++++++++++++++
+ src/apps/firstbootprompt/BootPromptWindow.h   |  2 +
+ 6 files changed, 92 insertions(+), 3 deletions(-)
+
+diff --git a/build/jam/DefaultBuildProfiles b/build/jam/DefaultBuildProfiles
+index 960eb73d99..fbbfc8a976 100644
+--- a/build/jam/DefaultBuildProfiles
++++ b/build/jam/DefaultBuildProfiles
+@@ -332,6 +332,14 @@ rule DefineDefaultBuildProfiles
+ 			SEARCH on $(vaioPWpaSupplicantPackages)
+ 				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages ] ;
+ 
++			# Mozc, the Japanese input method (BSD, from the Spritz Depot
++			# repository, sha256 4a705e756505b8b4854295a70135a8dcd436fc6f85ac
++			# 87aa20fcfb248349152d).
++			local vaioPInputPackages =
++				mozc-3.35.6354-4-x86_gcc2.hpkg ;
++			SEARCH on $(vaioPInputPackages)
++				= [ FDirName $(HAIKU_TOP) .. vaio-p-packages ] ;
++
+ 			# A newer CA bundle than the x86_gcc2 build-packages snapshot
+ 			# carries (2026_07_16). That snapshot is keyed by the repository
+ 			# definition's checksum, so the version cannot be bumped there;
+@@ -361,6 +369,8 @@ rule DefineDefaultBuildProfiles
+ 					: $(vaioPWpaSupplicantPackages) ;
+ 				AddPackageFilesToHaikuImage system packages
+ 					: $(vaioPCaRootPackages) ;
++				AddPackageFilesToHaikuImage system packages
++					: $(vaioPInputPackages) ;
+ 			} else {
+ 				Echo "vaio-p: skipping the x86_gcc2 package injection,"
+ 					"HAIKU_PACKAGING_ARCHS is $(HAIKU_PACKAGING_ARCHS)" ;
+diff --git a/data/launch/user b/data/launch/user
+index e1ee840b5e..5a78c7c802 100644
+--- a/data/launch/user
++++ b/data/launch/user
+@@ -56,7 +56,13 @@ target desktop {
+ 
+ 	job update-time {
+ 		launch /system/preferences/Time --update
+-		if setting ~/config/settings/networktime\ settings "synchronize at boot"
++		# It is on by default: without the file nobody has turned it off.
++		if {
++			or {
++				not file_exists ~/config/settings/networktime\ settings
++				setting ~/config/settings/networktime\ settings "synchronize at boot"
++			}
++		}
+ 		on network_available
+ 	}
+ 
+diff --git a/src/apps/firstbootprompt/BootPrompt.cpp b/src/apps/firstbootprompt/BootPrompt.cpp
+index 7df49290d4..7e9e5003b8 100644
+--- a/src/apps/firstbootprompt/BootPrompt.cpp
++++ b/src/apps/firstbootprompt/BootPrompt.cpp
+@@ -37,7 +37,8 @@ const char* kDeskbarSignature = "application/x-vnd.Be-TSKB";
+ 
+ BootPromptApp::BootPromptApp()
+ 	:
+-	BApplication(kAppSignature)
++	BApplication(kAppSignature),
++	fWindow(NULL)
+ {
+ }
+ 
+@@ -60,6 +61,7 @@ BootPromptApp::MessageReceived(BMessage* message)
+ 		// confirm box.
+ 		case MSG_BOOT_DESKTOP:
+ 		{
++			_SetTimeZone();
+ 			BLaunchRoster().Target("desktop");
+ 			sExitValue = 1;
+ 
+@@ -68,6 +70,7 @@ BootPromptApp::MessageReceived(BMessage* message)
+ 		}
+ 		case MSG_RUN_INSTALLER:
+ 		{
++			_SetTimeZone();
+ 			BLaunchRoster().Target("installer");
+ 			sExitValue = 0;
+ 
+@@ -91,7 +94,18 @@ void
+ BootPromptApp::ReadyToRun()
+ {
+ 	// Prompt the user to select his preferred language.
+-	new BootPromptWindow();
++	fWindow = new BootPromptWindow();
++}
++
++
++void
++BootPromptApp::_SetTimeZone()
++{
++	// before the desktop or the Installer starts, so that both have it
++	if (fWindow != NULL && fWindow->Lock()) {
++		fWindow->SetTimeZone();
++		fWindow->Unlock();
++	}
+ }
+ 
+ 
+diff --git a/src/apps/firstbootprompt/BootPrompt.h b/src/apps/firstbootprompt/BootPrompt.h
+index ff2e520ed3..40cbf3ed26 100644
+--- a/src/apps/firstbootprompt/BootPrompt.h
++++ b/src/apps/firstbootprompt/BootPrompt.h
+@@ -27,6 +27,12 @@ public:
+ 	virtual	void				MessageReceived(BMessage* message);
+ 			bool				QuitRequested();
+ 	virtual	void				ReadyToRun();
++
++private:
++			void				_SetTimeZone();
++
++private:
++			BootPromptWindow*	fWindow;
+ };
+ 
+ 
+diff --git a/src/apps/firstbootprompt/BootPromptWindow.cpp b/src/apps/firstbootprompt/BootPromptWindow.cpp
+index 92f86c5e33..76a069f01f 100644
+--- a/src/apps/firstbootprompt/BootPromptWindow.cpp
++++ b/src/apps/firstbootprompt/BootPromptWindow.cpp
+@@ -40,8 +40,11 @@
+ #include <StringItem.h>
+ #include <StringView.h>
+ #include <TextView.h>
++#include <TimeZone.h>
+ #include <UnicodeChar.h>
+ 
++#include <syscalls.h>
++
+ #include "BootPrompt.h"
+ #include "Keymap.h"
+ #include "KeymapNames.h"
+@@ -78,6 +81,16 @@ static const size_t kLanguageKeymapMappingsSize
+ 	= sizeof(kLanguageKeymapMappings) / sizeof(kLanguageKeymapMappings[0]);
+ 
+ 
++// Languages that are spoken in one time zone only, so that choosing one tells
++// the time zone, too.
++static const struct {
++	const char*	language;
++	const char*	timeZone;
++} kLanguageTimeZones[] = {
++	{ "ja", "Asia/Tokyo" },
++};
++
++
+ class LanguageItem : public BStringItem {
+ public:
+ 	LanguageItem(const char* label, const char* language)
+@@ -298,6 +311,44 @@ BootPromptWindow::MessageReceived(BMessage* message)
+ }
+ 
+ 
++/*!	Called when the user is done. Does nothing if a time zone has been set
++	before, for example on an installed system.
++*/
++void
++BootPromptWindow::SetTimeZone()
++{
++	BPath path;
++	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
++		|| path.Append("Time settings") != B_OK)
++		return;
++
++	BFile file(path.Path(), B_READ_ONLY);
++	BMessage settings;
++	const char* current;
++	if (file.InitCheck() == B_OK && settings.Unflatten(&file) == B_OK
++		&& settings.FindString("timezone", &current) == B_OK
++		&& strcmp(current, BTimeZone::kNameOfGmtZone) != 0)
++		return;
++
++	LanguageItem* item = static_cast<LanguageItem*>(
++		fLanguagesListView->ItemAt(fLanguagesListView->CurrentSelection(0)));
++	if (item == NULL)
++		return;
++
++	BLanguage language(item->Language());
++	for (size_t i = 0; i < B_COUNT_OF(kLanguageTimeZones); i++) {
++		if (strcmp(language.Code(), kLanguageTimeZones[i].language) != 0)
++			continue;
++
++		BTimeZone timeZone(kLanguageTimeZones[i].timeZone);
++		MutableLocaleRoster::Default()->SetDefaultTimeZone(timeZone);
++		_kern_set_timezone(timeZone.OffsetFromGMT(), timeZone.ID().String(),
++			timeZone.ID().Length());
++		return;
++	}
++}
++
++
+ bool
+ BootPromptWindow::QuitRequested()
+ {
+diff --git a/src/apps/firstbootprompt/BootPromptWindow.h b/src/apps/firstbootprompt/BootPromptWindow.h
+index e4a9ddffcd..86f8b4db46 100644
+--- a/src/apps/firstbootprompt/BootPromptWindow.h
++++ b/src/apps/firstbootprompt/BootPromptWindow.h
+@@ -32,6 +32,8 @@ public:
+ 			bool				QuitRequested();
+ 	virtual	void				MessageReceived(BMessage* message);
+ 
++			void				SetTimeZone();
++
+ private:
+ 			void				_InitCatalog(bool saveSettings);
+ 			void				_UpdateStrings();
+-- 
+2.53.0
+

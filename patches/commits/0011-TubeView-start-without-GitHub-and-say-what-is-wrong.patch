@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:00:55 +0900
+Subject: [PATCH 11/22] TubeView: start without GitHub, and say what is wrong
+
+The first start downloaded yt-dlp and failed for good when the clock was
+wrong, as no certificate was valid yet. Ship yt-dlp in the image, fall
+back to pkgman's, set a clock that is older than the program, and
+explain a wrong clock, no network and machines without a GMA500.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/images/definitions/regular |   9 +++
+ src/apps/tubeview/TubeView.cpp       |   4 +-
+ src/apps/tubeview/tubeview_helper.py | 108 ++++++++++++++++++++-------
+ 3 files changed, 93 insertions(+), 28 deletions(-)
+
+diff --git a/build/jam/images/definitions/regular b/build/jam/images/definitions/regular
+index 93caea8f1f..920d2bbb37 100644
+--- a/build/jam/images/definitions/regular
++++ b/build/jam/images/definitions/regular
+@@ -425,6 +425,15 @@ AddFilesToHaikuImage home config settings : $(shortcutsSettingsFile) ;
+ # its SHA-256. The boot loader looks for it in non-packaged, where it reads files
+ # before packagefs is up. Intel's license allows redistribution of the binaries
+ # with the license beside them.
++# TubeView starts with this yt-dlp (Unlicense) and gets newer ones by itself.
++if TubeView in $(SYSTEM_APPS) {
++	AddFilesToHaikuImage system non-packaged data TubeView
++		: [ DownloadFile yt-dlp
++			: https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp
++			:
++			: 64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf ] ;
++}
++
+ if $(TARGET_ARCH) = x86 || $(TARGET_ARCH) = x86_64 {
+ 	local intelUcode = https://raw.githubusercontent.com/intel/Intel-Linux-Processor-Microcode-Data-Files/d71fe4e2f0f70a49ebbac7f2c7e915f181361974 ;
+ 	local ucodeFiles ;
+diff --git a/src/apps/tubeview/TubeView.cpp b/src/apps/tubeview/TubeView.cpp
+index 995e682059..b70e613e28 100644
+--- a/src/apps/tubeview/TubeView.cpp
++++ b/src/apps/tubeview/TubeView.cpp
+@@ -936,7 +936,9 @@ public:
+ 				// Late ones of the last film come before the next has started.
+ 				if (!fPlaying)
+ 					break;
+-				_Stop(sFailed ? "再生できなくなりました" : "");
++				_Stop(!sFailed ? "" : access("/dev/graphics/poulsbo", F_OK) != 0
++					? "この機種では再生できません (Intel GMA500 が必要です)"
++					: "再生できなくなりました");
+ 				break;
+ 			case kMsgClosed:
+ 				if (!fClosing)
+diff --git a/src/apps/tubeview/tubeview_helper.py b/src/apps/tubeview/tubeview_helper.py
+index 64913be22d..ace9cf0b83 100644
+--- a/src/apps/tubeview/tubeview_helper.py
++++ b/src/apps/tubeview/tubeview_helper.py
+@@ -19,10 +19,12 @@ their fields separated by tabs:
+ 
+ import concurrent.futures
+ import hashlib
++import importlib.util
+ import json
+ import os
+ import re
+ import shutil
++import subprocess
+ import sys
+ import threading
+ import time
+@@ -34,6 +36,8 @@ CACHE = sys.argv[1]
+ THUMBNAILS = os.path.join(CACHE, "thumbnails")
+ RELEASE = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
+ CURRENT = os.path.join(CACHE, "yt-dlp.json")
++# The image brings one, so that the first start does not need GitHub.
++SHIPPED = "/boot/system/non-packaged/data/TubeView/yt-dlp"
+ WEEK = 7 * 24 * 3600
+ 
+ output = threading.Lock()
+@@ -69,6 +73,70 @@ def current():
+     return None
+ 
+ 
++def unpack(archive, name):
++    """Unpacked, Python can keep the compiled modules next to them."""
++    target = os.path.join(CACHE, name)
++    shutil.rmtree(target + ".new", ignore_errors=True)
++    with zipfile.ZipFile(archive) as file:
++        file.extractall(target + ".new")
++    shutil.rmtree(target, ignore_errors=True)
++    os.rename(target + ".new", target)
++
++
++def remember(name, checked):
++    with open(CURRENT + ".new", "w") as file:
++        json.dump({"name": name, "checked": checked}, file)
++    os.replace(CURRENT + ".new", CURRENT)
++
++
++def first():
++    """What to begin with: the image's, else the newest, else pkgman's."""
++    try:
++        with open(SHIPPED, "rb") as file:
++            name = "yt-dlp-" + hashlib.sha256(file.read()).hexdigest()[:16]
++        unpack(SHIPPED, name)
++        remember(name, 0)
++        return
++    except (OSError, zipfile.BadZipFile):
++        pass
++    try:
++        update()
++    except Exception:
++        if importlib.util.find_spec("yt_dlp") is None:
++            raise
++
++
++def set_clock():
++    """With an empty clock battery it is years ago, when no certificate was
++    valid yet. Being older than this file is proof enough."""
++    if time.time() > os.path.getmtime(__file__) - 24 * 3600:
++        return
++    say("S", "時計がずれているので合わせています…")
++    try:
++        subprocess.run(["/boot/system/preferences/Time", "--update"],
++                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                       timeout=30)
++    except (OSError, subprocess.SubprocessError):
++        pass    # explain() tells
++
++
++def explain(error):
++    text = str(error)
++    if "certificate is not yet valid" in text \
++            or "certificate has expired" in text:
++        return (time.strftime("時計の日付 (%Y年%m月%d日) がずれているため、"
++                              "安全な接続ができません。日時を直してから"
++                              "もう一度試してください"))
++    if re.search(r"Name or service not known|getaddrinfo|Errno.*(resolve|"
++                 r"unreachable|refused)|No address|resolution|timed out",
++                 text, re.I):
++        return ("インターネットにつながりません。接続を確かめてから"
++                "もう一度試してください")
++    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
++    text = re.sub(r"^ERROR: (\[[^]]*\] )?([\w-]{11}: )?", "", text)
++    return text.split("; please report")[0][:300]
++
++
+ def update():
+     """Gets the newest yt-dlp. True if that is another one than before."""
+     old = current()
+@@ -83,17 +151,9 @@ def update():
+         archive = os.path.join(CACHE, "download")
+         with open(archive, "wb") as file:
+             file.write(data)
+-        # Unpacked, Python can keep the compiled modules next to them.
+-        target = os.path.join(CACHE, name)
+-        shutil.rmtree(target + ".new", ignore_errors=True)
+-        with zipfile.ZipFile(archive) as file:
+-            file.extractall(target + ".new")
+-        shutil.rmtree(target, ignore_errors=True)
+-        os.rename(target + ".new", target)
++        unpack(archive, name)
+         os.remove(archive)
+-    with open(CURRENT + ".new", "w") as file:
+-        json.dump({"name": name, "checked": time.time()}, file)
+-    os.replace(CURRENT + ".new", CURRENT)
++    remember(name, time.time())
+     # The one before may still be in use; the ones before that are not.
+     keep = {name, old["name"] if old else name}
+     for entry in os.listdir(CACHE):
+@@ -213,8 +273,6 @@ def handle(line, again):
+     try:
+         {"search": search, "play": play}[command](request, *arguments)
+     except Exception as error:
+-        text = re.sub(r"\x1b\[[0-9;]*m", "", str(error))
+-        text = re.sub(r"^ERROR: (\[[^]]*\] )?([\w-]{11}: )?", "", text)
+         state = current()
+         # YouTube changes often: maybe there is a newer yt-dlp by now.
+         if not again and state and time.time() - state["checked"] > 3600:
+@@ -228,39 +286,36 @@ def handle(line, again):
+                 with output:
+                     os.execv(sys.executable, [sys.executable, "-u", __file__,
+                                               CACHE, line])
+-        say("E", request, text.split("; please report")[0][:300])
++        say("E", request, explain(error))
+ 
+ 
+ def main():
+     os.makedirs(THUMBNAILS, exist_ok=True)
+     state = current()
+-    if state is None:
+-        say("S", "はじめての準備をしています (yt-dlp を取得中)…")
+-        try:
+-            update()
+-        except Exception as error:
+-            say("S", "yt-dlp を取得できません: " + str(error)[:200])
+-            # Every request tries again below.
+-        state = current()
+ 
+     def ready():
+         nonlocal state
+         with library:
+             if state is None:
+-                update()
+-                state = current()
++                say("S", "はじめての準備をしています…")
++                try:
++                    first()
++                finally:
++                    say("S", "")
++                state = current() or {"name": "", "checked": 0}
+             path = os.path.join(CACHE, state["name"])
+-            if path not in sys.path:
++            if state["name"] and path not in sys.path:
+                 sys.path.insert(0, path)
+ 
+     def warm_up():
+         try:
++            set_clock()
+             ready()
+             say("S", "YouTube の準備をしています…")
+             downloader()
+             say("S", "")
+         except Exception as error:
+-            say("S", "準備できません: " + str(error)[:200])
++            say("S", "準備できません: " + explain(error))
+             return
+         if time.time() - state["checked"] > WEEK:
+             try:
+@@ -276,8 +331,7 @@ def main():
+         try:
+             ready()
+         except Exception as error:
+-            say("E", line.split("\t")[1], "yt-dlp を取得できません: "
+-                + str(error)[:200])
++            say("E", line.split("\t")[1], "準備できません: " + explain(error))
+             return
+         handle(line, again)
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:56:56 +0900
+Subject: [PATCH 07/22] kernel settings: enable the second CPU again
+
+It was disabled because the boot hung on the VAIO P; the cause, the
+unmapped memory above the second CPU's first stack pointer, is fixed.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ data/settings/kernel/drivers/kernel | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/data/settings/kernel/drivers/kernel b/data/settings/kernel/drivers/kernel
+index 8bff7f0f06..99aa79e176 100644
+--- a/data/settings/kernel/drivers/kernel
++++ b/data/settings/kernel/drivers/kernel
+@@ -1,4 +1,4 @@
+-disable_smp true
++#disable_smp true
+ 	# Disables multiprocessor support, which is enabled by default.
+ 
+ #disable_ioapic true
+-- 
+2.53.0
+

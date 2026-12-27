@@ -1,0 +1,21 @@
+# <sha256> <address> of the packages the image takes as files (vaio-p-packages/)
+c61f2bd98f2da0cada0d37be167206166537e9e1a315cd6a5da6cbe66dd45a48 https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/vim_x86-9.1.1618-1-x86_gcc2.hpkg
+cc29990aa003be971eefbc44a3c64096d4edad71ae6928a85c6876265ba3061c https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/ca_root_certificates-2026_10_20-1-any.hpkg
+dbc16c1c0573fd6f9cfaec4ff0da41be203b8f5237eac412372022fa14383e58 https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/nss_x86-3.134-1-x86_gcc2.hpkg
+20011a37da06bfe8a76dadb225f49e92b6ec37d77db1f4f4d1d17b772cfa47d3 https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/nspr_x86-4.39-1-x86_gcc2.hpkg
+dd93b2a0ee761aeaca375ba1ce2414102a12307b4225735d64f9f8cb1c3dcf38 https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/libexecinfo_x86-1.1-6-x86_gcc2.hpkg
+b01c33de74a97cfaa6ce9c8bb2249f47345c9ac0adbf96680c1691d7ff902727 https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/util_linux_x86_libuuid-2.34-5-x86_gcc2.hpkg
+9020977a8ca2867c66746799523f3833b2a5843f59a57e40eebefd78b59aa4c7 https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/sqlite_x86-3.54.1.0-1-x86_gcc2.hpkg
+4def17a893ef671669392913e61d7ca7c9b7385232f7965adbb04b7055ab05bc https://pkgman.rainygirl.com/x86_gcc2-webpositive/packages/haikuwebkit_x86-1.9.19-30-x86_gcc2.hpkg
+58fea6080d85113fdc280d9300fcbaa1d5b40dbbf1364c92580d30529f8b564b https://pkgman.rainygirl.com/x86_gcc2-webpositive/packages/msvdx_media_x86-1.0.0-4-x86_gcc2.hpkg
+9f710fd54eacd4aff55fed74788f44f93d125cba980d41ccab9872e942c80a23 https://pkgman.rainygirl.com/x86_gcc2-webpositive/packages/msvdx_firmware-0.30-2-any.hpkg
+74a6221ae1f3b1ce3b9b3dbc5be2cb8472e80bb5636f2be19626404a8100fcd4 https://pkgman.rainygirl.com/x86_gcc2-webpositive/packages/webpositive_hwvideo-1.0.0-2-x86_gcc2.hpkg
+8ec4c3c11b56e28d54696d34067c4adb2740d7c81f0b23210db867d15b0da09a https://pkgman.rainygirl.com/x86_gcc2/packages/rchromium_x86-114.0.5735.199-38-x86_gcc2.hpkg
+92fd0a0aebc9f880e49036b9bce0cc98947a6d8a8350577cd275009588617bac https://raw.githubusercontent.com/rainygirl/renkuos-sony-vaio-p-patch/main/wpa_supplicant/wpa_supplicant-2.11.haiku.1.renku1-1-x86_gcc2.hpkg
+21be0270fe2968683c2b9456203f2a7ceda9973cc516530c998e07fd9fff2e70 https://github.com/wainohito/mozc/releases/download/renkuos-3.35.6354-4/mozc-3.35.6354-4-x86_gcc2.hpkg
+5f38b79edc472105104d8b4b0fa5aa806a6a406f608be046b323dbbdcec4fa3f https://github.com/wainohito/mozc/releases/download/renkuos-3.35.6354-4/terminalj_plus-1.0.0-2-x86_gcc2.hpkg
+b3e3242cba7400711c26de774c20f4ff10ef9b3294680cd05770dc614a5619da https://github.com/wainohito/mozc/releases/download/renkuos-3.35.6354-4/qt6_base_x86-6.10.3.2-1-x86_gcc2.hpkg
+5d759734f494aac85e4e300284e2e5a8e214dbfd5d86ff8cdfbcb22cb04c66a9 https://github.com/wainohito/mozc/releases/download/renkuos-3.35.6354-4/qthaikuplugins_x86-5.15.16.0.3-1-x86_gcc2.hpkg
+57384dac62cfb2e95def689b75751277c6b5b7f79e4e1b8be6af53c2c8b167ce https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/glib2_x86-2.90.1-9-x86_gcc2.hpkg
+84b8b80e80ac8a49f784a7b3c613dab143394b783e9f54d8005f79e45f4e92dc https://eu.hpkg.haiku-os.org/haikuports/master/x86_gcc2/current/packages/json_glib_x86-1.10.8-1-x86_gcc2.hpkg
+0d6f12dcc396710ecca4f3a7f1e8e7911a832ea594225dacaf72ec93771e2d63 https://github.com/wainohito/whitegate/releases/download/v0.3.3/whitegate-0.3.3-1-x86_gcc2.hpkg

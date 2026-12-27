@@ -1,0 +1,4983 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:56:56 +0900
+Subject: [PATCH 06/22] apps: add TubeView, a YouTube player for the Intel
+ GMA500
+
+Search results with pictures on the left, the video on the right or on
+the whole screen, up to 1080p. A Python helper that stays running talks
+to YouTube through yt-dlp, which it downloads on first use and checks
+against the release's SHA-256 sums.
+
+The playback engine moves out of PoulsboPlayer.cpp into Playback.h, for
+both programs. It now reports the end of a film to a messenger, can be
+used for one film after another, and follows a view that is resized.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/images/definitions/regular     |    2 +
+ build/jam/packages/Haiku                 |    6 +
+ src/apps/Jamfile                         |    1 +
+ src/apps/poulsboplayer/Playback.h        | 1587 ++++++++++++++++++++++
+ src/apps/poulsboplayer/PoulsboPlayer.cpp | 1522 +--------------------
+ src/apps/tubeview/Jamfile                |   70 +
+ src/apps/tubeview/TubeView.cpp           | 1368 +++++++++++++++++++
+ src/apps/tubeview/TubeView.rdef          |   20 +
+ src/apps/tubeview/tubeview_helper.py     |  274 ++++
+ 9 files changed, 3331 insertions(+), 1519 deletions(-)
+ create mode 100644 src/apps/poulsboplayer/Playback.h
+ create mode 100644 src/apps/tubeview/Jamfile
+ create mode 100644 src/apps/tubeview/TubeView.cpp
+ create mode 100644 src/apps/tubeview/TubeView.rdef
+ create mode 100644 src/apps/tubeview/tubeview_helper.py
+
+diff --git a/build/jam/images/definitions/regular b/build/jam/images/definitions/regular
+index 0f72ba60a0..93caea8f1f 100644
+--- a/build/jam/images/definitions/regular
++++ b/build/jam/images/definitions/regular
+@@ -57,6 +57,7 @@ SYSTEM_APPS += [ FFilterByBuildFeatures
+ 	SerialConnect
+ 	SoftwareUpdater
+ 	SoundRecorder
++	TubeView@ffmpeg
+ ] ;
+ 
+ DESKBAR_APPLICATIONS +=
+@@ -74,6 +75,7 @@ DESKBAR_APPLICATIONS +=
+ 	SerialConnect
+ 	SoftwareUpdater
+ 	SoundRecorder
++	TubeView
+ ;
+ 
+ DESKBAR_DESKTOP_APPLETS +=
+diff --git a/build/jam/packages/Haiku b/build/jam/packages/Haiku
+index 75a3307d49..bf96a35108 100644
+--- a/build/jam/packages/Haiku
++++ b/build/jam/packages/Haiku
+@@ -409,6 +409,12 @@ AddFilesToPackage data KeyboardLayouts ThinkPad
+ local terminalThemes = [ Glob $(HAIKU_TOP)/data/system/data/terminal_themes : "[a-zA-Z0-9 ]*" ] ;
+ AddFilesToPackage data Terminal Themes : $(terminalThemes) ;
+ 
++# TubeView's YouTube helper
++if TubeView in $(SYSTEM_APPS) {
++	AddFilesToPackage data TubeView
++		: [ FDirName $(HAIKU_TOP) src apps tubeview tubeview_helper.py ] ;
++}
++
+ # boot module links
+ AddBootModuleSymlinksToPackage
+ 	acpi@x86,x86_64,arm64
+diff --git a/src/apps/Jamfile b/src/apps/Jamfile
+index 089411d3f6..aaeaaf00c6 100644
+--- a/src/apps/Jamfile
++++ b/src/apps/Jamfile
+@@ -58,6 +58,7 @@ HaikuSubInclude switcher ;
+ HaikuSubInclude terminal ;
+ HaikuSubInclude text_search ;
+ HaikuSubInclude tracker ;
++HaikuSubInclude tubeview ;
+ HaikuSubInclude tv ;
+ HaikuSubInclude webpositive ;
+ HaikuSubInclude workspaces ;
+diff --git a/src/apps/poulsboplayer/Playback.h b/src/apps/poulsboplayer/Playback.h
+new file mode 100644
+index 0000000000..d2ac918d0b
+--- /dev/null
++++ b/src/apps/poulsboplayer/Playback.h
+@@ -0,0 +1,1587 @@
++/*
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ *
++ * Video playback on the Intel GMA500, for the programs that include this once.
++ *
++ * H.264 is decoded by the chipset's video decoder straight into the buffers of
++ * the video overlay, so no picture is ever touched by the CPU. Everything else
++ * is decoded in software into the same kind of buffer.
++ *
++ * Threads: one reader per input, one for video decoding, one for display; the
++ * sound comes out of BSoundPlayer's callback, whose position is the clock.
++ * There is one film at a time, its state is global.
++ */
++#ifndef PLAYBACK_H
++#define PLAYBACK_H
++
++
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <Application.h>
++#include <Bitmap.h>
++#include <Messenger.h>
++#include <Screen.h>
++#include <SoundPlayer.h>
++#include <View.h>
++#include <Window.h>
++
++#include <poulsbo_overlay.h>
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavcodec/bsf.h>
++#include <libavformat/avformat.h>
++#include <libavutil/opt.h>
++#include <libswresample/swresample.h>
++#include <libswscale/swscale.h>
++
++#include "msvdx/hw/msvdx.h"
++}
++
++#include "msvdx/rtv_msvdx.h"
++
++
++static const bigtime_t kNoTime = INT64_MIN;
++static const int kMaxHeld = 5;		// pictures outside of the decoder
++static const int kOutputRate = 48000;
++
++typedef std::unique_lock<std::mutex> Locker;
++
++static std::atomic<bool> sQuit(false);
++static std::atomic<bool> sFailed(false);
++static std::atomic<int> sReadySerial(-1);	// that has pictures to show
++static std::atomic<int> sSerial(0);	// counts seeks: tells old data from new
++static bool sBenchmark = false;
++static bool sVerbose = false;
++static bool sVerify = false;
++static const char* sDumpPath = NULL;
++
++// who to tell, and how, that the film is over or cannot go on (sFailed)
++static BMessenger sTarget;
++static uint32 sEndMessage = B_QUIT_REQUESTED;
++
++/*!	--log: when what was shown, and how far the sound moved the clock. */
++struct LogEntry {
++	std::atomic<char> what;	// 'p'icture, 'c'lock, ...
++	bigtime_t	at;
++	bigtime_t	time;
++	bigtime_t	value;		// picture: time _Show() took, clock: correction
++};
++static const int kLogSize = 40000;
++static LogEntry* sLog = NULL;
++static std::atomic<int> sLogCount(0);
++
++
++static void
++log_entry(char what, bigtime_t at, bigtime_t time, bigtime_t value)
++{
++	if (sLog == NULL)
++		return;
++	int index = sLogCount++;
++	if (index < kLogSize) {
++		sLog[index].at = at;
++		sLog[index].time = time;
++		sLog[index].value = value;
++		sLog[index].what = what;	// last: it is complete now
++	}
++}
++
++
++/*!	Writes the log while the film runs, so that it survives a crash. */
++static void
++write_log(const char* path)
++{
++	set_thread_priority(find_thread(NULL), B_LOW_PRIORITY);
++	FILE* file = strcmp(path, "-") == 0 ? stdout : fopen(path, "w");
++	if (file == NULL)
++		return;
++	int next = 0;
++	bool last;
++	do {
++		last = sQuit;
++		while (next < kLogSize && sLog[next].what != 0) {
++			LogEntry& entry = sLog[next++];
++			fprintf(file, "%c %lld %lld %lld\n", entry.what.load(),
++				(long long)entry.at, (long long)entry.time,
++				(long long)entry.value);
++		}
++		fflush(file);
++		snooze(300000);
++	} while (!last);
++	if (file != stdout)
++		fclose(file);
++}
++
++
++static bigtime_t
++cpu_time()
++{
++	system_info info;
++	get_system_info(&info);
++	std::vector<cpu_info> cpus(info.cpu_count);
++	get_cpu_info(0, info.cpu_count, cpus.data());
++	bigtime_t active = 0;
++	for (cpu_info& cpu : cpus)
++		active += cpu.active_time;
++	return active / info.cpu_count;
++}
++
++
++static int
++interrupted(void*)
++{
++	return sQuit ? 1 : 0;
++}
++
++
++//	#pragma mark - PacketQueue
++
++
++struct Packet {
++	AVPacket*	packet;		// NULL: the end of the stream
++	int			serial;
++};
++
++
++class PacketQueue {
++public:
++	explicit PacketQueue(size_t limit) : fLimit(limit), fSize(0) {}
++	~PacketQueue() { Flush(); }
++
++	/*!	Takes the packet over. Waits while the queue is full. */
++	void Put(AVPacket* packet, int serial)
++	{
++		Locker locker(fMutex);
++		while (fSize > fLimit && !sQuit && serial == sSerial)
++			fChanged.wait_for(locker, std::chrono::milliseconds(50));
++		if (sQuit || serial != sSerial) {
++			av_packet_free(&packet);
++			return;
++		}
++		fPackets.push_back({packet, serial});
++		fSize += packet != NULL ? packet->size + sizeof(AVPacket) : 0;
++		fChanged.notify_all();
++	}
++
++	bool Get(Packet& packet, bool wait)
++	{
++		Locker locker(fMutex);
++		while (fPackets.empty()) {
++			if (!wait || sQuit)
++				return false;
++			fChanged.wait_for(locker, std::chrono::milliseconds(50));
++		}
++		packet = fPackets.front();
++		fPackets.pop_front();
++		if (packet.packet != NULL)
++			fSize -= packet.packet->size + sizeof(AVPacket);
++		fChanged.notify_all();
++		return true;
++	}
++
++	size_t Size()
++	{
++		Locker locker(fMutex);
++		return fSize;
++	}
++
++	void Flush()
++	{
++		Locker locker(fMutex);
++		for (Packet& packet : fPackets)
++			av_packet_free(&packet.packet);
++		fPackets.clear();
++		fSize = 0;
++		fChanged.notify_all();
++	}
++
++private:
++	std::mutex				fMutex;
++	std::condition_variable	fChanged;
++	std::deque<Packet>		fPackets;
++	size_t					fLimit;
++	size_t					fSize;
++};
++
++
++//	#pragma mark - Clock
++
++
++/*!	The time in the film. Runs with the system's clock between corrections. */
++class Clock {
++public:
++	Clock() : fTime(kNoTime), fAt(0), fPaused(false) {}
++
++	void Set(bigtime_t time, bigtime_t at)
++	{
++		Locker locker(fMutex);
++		if (time != kNoTime && fTime != kNoTime && !fPaused)
++			{
++			bigtime_t correction = time - (fTime + at - fAt);
++			log_entry('c', system_time(), time, correction);
++			// The estimates of the latency are not exact: follow them slowly.
++			if (llabs(correction) < 30000)
++				time -= correction * 15 / 16;
++			}
++		fTime = time;
++		fAt = at;
++	}
++
++	void Invalidate() { Set(kNoTime, 0); }
++
++	bigtime_t Get()
++	{
++		Locker locker(fMutex);
++		return _Get();
++	}
++
++	void SetPaused(bool paused)
++	{
++		Locker locker(fMutex);
++		if (paused == fPaused)
++			return;
++		bigtime_t time = _Get();
++		fPaused = paused;
++		if (time != kNoTime) {
++			fTime = time;
++			fAt = system_time();
++		}
++	}
++
++private:
++	bigtime_t _Get()
++	{
++		if (fTime == kNoTime || fPaused)
++			return fTime;
++		return fTime + system_time() - fAt;
++	}
++
++	std::mutex	fMutex;
++	bigtime_t	fTime;
++	bigtime_t	fAt;
++	bool		fPaused;
++};
++
++
++static Clock sClock;
++
++
++/*!	Before another film, once all threads of the last one are gone. */
++static inline void
++reset_engine()
++{
++	sClock.SetPaused(false);
++	sClock.Invalidate();
++	sReadySerial = -1;
++	sSerial++;
++	sFailed = false;
++	sQuit = false;
++}
++
++
++//	#pragma mark - Input
++
++
++class Input {
++public:
++	Input() : fContext(NULL), fVideo(-1), fAudio(-1), fSeekTo(kNoTime) {}
++
++	~Input()
++	{
++		Join();
++		avformat_close_input(&fContext);
++	}
++
++	bool Open(const char* url)
++	{
++		fContext = avformat_alloc_context();
++		if (fContext == NULL)
++			return false;
++		fContext->interrupt_callback.callback = interrupted;
++		AVDictionary* options = NULL;
++		if (strncmp(url, "http", 4) == 0) {
++			av_dict_set(&options, "reconnect", "1", 0);
++			av_dict_set(&options, "reconnect_streamed", "1", 0);
++			av_dict_set(&options, "reconnect_delay_max", "5", 0);
++		}
++		int error = avformat_open_input(&fContext, url, NULL, &options);
++		av_dict_free(&options);
++		if (error >= 0)
++			error = avformat_find_stream_info(fContext, NULL);
++		if (error < 0) {
++			char text[AV_ERROR_MAX_STRING_SIZE];
++			av_strerror(error, text, sizeof(text));
++			// The addresses of streams are long and carry access tokens.
++			fprintf(stderr, "cannot open %.60s: %s\n", url, text);
++			return false;
++		}
++		return true;
++	}
++
++	AVStream* Find(AVMediaType type)
++	{
++		int index = av_find_best_stream(fContext, type, -1, -1, NULL, 0);
++		if (index < 0)
++			return NULL;
++		(type == AVMEDIA_TYPE_VIDEO ? fVideo : fAudio) = index;
++		return fContext->streams[index];
++	}
++
++	bigtime_t Duration() const { return fContext->duration; }
++	bigtime_t StartTime() const
++	{
++		return fContext->start_time == AV_NOPTS_VALUE
++			? 0 : fContext->start_time;
++	}
++
++	void Run(PacketQueue* video, PacketQueue* audio)
++	{
++		for (unsigned i = 0; i < fContext->nb_streams; i++) {
++			if ((int)i != fVideo && (int)i != fAudio)
++				fContext->streams[i]->discard = AVDISCARD_ALL;
++		}
++		fThread = std::thread([=] { _Read(video, audio); });
++	}
++
++	void Seek(bigtime_t time) { fSeekTo = time; }
++
++	void Join()
++	{
++		if (fThread.joinable())
++			fThread.join();
++	}
++
++private:
++	void _Read(PacketQueue* video, PacketQueue* audio)
++	{
++		int serial = sSerial;
++		bool ended = false;
++		while (!sQuit) {
++			bigtime_t seek = fSeekTo.exchange(kNoTime);
++			if (seek != kNoTime) {
++				serial = sSerial;
++				ended = false;
++				if (avformat_seek_file(fContext, -1, INT64_MIN, seek, seek, 0)
++						< 0)
++					fprintf(stderr, "cannot seek here\n");
++			}
++			if (ended) {
++				snooze(20000);
++				continue;
++			}
++
++			AVPacket* packet = av_packet_alloc();
++			int error = av_read_frame(fContext, packet);
++			if (error == AVERROR(EAGAIN)) {
++				av_packet_free(&packet);
++				snooze(5000);
++				continue;
++			}
++			if (error < 0) {
++				av_packet_free(&packet);
++				if (error != AVERROR_EOF && !sQuit) {
++					char text[AV_ERROR_MAX_STRING_SIZE];
++					av_strerror(error, text, sizeof(text));
++					fprintf(stderr, "reading stopped: %s\n", text);
++				}
++				if (fVideo >= 0)
++					video->Put(NULL, serial);
++				if (fAudio >= 0)
++					audio->Put(NULL, serial);
++				ended = true;
++			} else if (packet->stream_index == fVideo)
++				video->Put(packet, serial);
++			else if (packet->stream_index == fAudio)
++				audio->Put(packet, serial);
++			else
++				av_packet_free(&packet);
++		}
++	}
++
++	AVFormatContext*		fContext;
++	int						fVideo;
++	int						fAudio;
++	std::atomic<bigtime_t>	fSeekTo;
++	std::thread				fThread;
++};
++
++
++static bigtime_t
++to_time(int64_t value, AVRational base)
++{
++	return value == AV_NOPTS_VALUE
++		? kNoTime : av_rescale_q(value, base, AVRational{1, 1000000});
++}
++
++
++//	#pragma mark - Sound
++
++
++class Sound {
++	struct Chunk {
++		bigtime_t			time;		// of the first sample
++		int					serial;
++		std::vector<float>	samples;
++	};
++	static const size_t kChunks = 24;	// about half a second
++
++public:
++	Sound(AVStream* stream, PacketQueue& queue)
++		:
++		fStream(stream), fQueue(queue), fCodec(NULL), fConverter(NULL),
++		fFrame(av_frame_alloc()), fPlayer(NULL), fTime(kNoTime),
++		fSkipTo(kNoTime), fSerial(-1),
++		fPlayedSerial(-1), fUsed(0), fVolume(1), fPaused(false), fEnded(false), fUnderruns(0),
++		fLatency(0)
++	{
++	}
++
++	~Sound()
++	{
++		if (fPlayer != NULL)
++			fPlayer->Stop();
++		delete fPlayer;
++		if (fThread.joinable())
++			fThread.join();
++		swr_free(&fConverter);
++		avcodec_free_context(&fCodec);
++		av_frame_free(&fFrame);
++	}
++
++	bool Start()
++	{
++		const AVCodec* codec
++			= avcodec_find_decoder(fStream->codecpar->codec_id);
++		if (codec == NULL)
++			return false;
++		fCodec = avcodec_alloc_context3(codec);
++		if (fCodec == NULL
++			|| avcodec_parameters_to_context(fCodec, fStream->codecpar) < 0
++			|| avcodec_open2(fCodec, codec, NULL) < 0)
++			return false;
++
++		media_raw_audio_format format = media_raw_audio_format::wildcard;
++		format.frame_rate = kOutputRate;
++		format.channel_count = 2;
++		format.format = media_raw_audio_format::B_AUDIO_FLOAT;
++		format.byte_order = B_MEDIA_HOST_ENDIAN;
++		format.buffer_size = 2048 * 2 * sizeof(float);
++		fPlayer = new BSoundPlayer(&format, "PoulsboPlayer", _Play, NULL, this);
++		if (fPlayer->InitCheck() != B_OK || fPlayer->Start() != B_OK)
++			return false;
++		UpdateLatency();
++		fThread = std::thread([=] { _Run(); });
++		return true;
++	}
++
++	/*!	Not from the callback: the thread that calls it is the one that answers.
++	*/
++	void UpdateLatency()
++	{
++		bigtime_t latency = fPlayer->Latency();
++		if (latency >= 0 && latency < 2000000)
++			fLatency = latency;
++	}
++
++	void SetPaused(bool paused) { fPaused = paused; }
++	int Underruns() const { return fUnderruns; }
++	void SkipTo(bigtime_t time) { fSkipTo = time; }
++
++	void SetVolume(float volume) { fVolume = volume; }
++	void ChangeVolume(float by)
++	{
++		fVolume = std::max(0.0f, std::min(1.0f, fVolume + by));
++	}
++
++private:
++	static void _Play(void* cookie, void* buffer, size_t size,
++		const media_raw_audio_format& format)
++	{
++		((Sound*)cookie)->_Fill((float*)buffer, size / sizeof(float));
++	}
++
++	/*!	Runs before almost everything else in the system, so it only copies. */
++	void _Fill(float* out, size_t count)
++	{
++		memset(out, 0, count * sizeof(float));
++		if (fPaused || sReadySerial != sSerial)
++			return;
++
++		bigtime_t at = system_time() + fLatency;
++		size_t done = 0;
++		bool timed = false;
++		Locker locker(fMutex);
++		while (done < count && !fChunks.empty()) {
++			Chunk& chunk = fChunks.front();
++			if (chunk.serial != sSerial || fUsed == chunk.samples.size()) {
++				fSpare.swap(chunk.samples);
++				fChunks.pop_front();
++				fUsed = 0;
++				fChanged.notify_all();
++				continue;
++			}
++			if (fUsed == 0 && chunk.time != kNoTime)
++				fTime = chunk.time;
++			if (!timed && fTime != kNoTime) {
++				sClock.Set(fTime - _Duration(done), at);
++				timed = true;
++			}
++			size_t now = std::min(count - done, chunk.samples.size() - fUsed);
++			float volume = fVolume;
++			for (size_t i = 0; i < now; i++)
++				out[done + i] = chunk.samples[fUsed + i] * volume;
++			done += now;
++			fUsed += now;
++			if (fTime != kNoTime)
++				fTime += _Duration(now);
++			fPlayedSerial = chunk.serial;
++		}
++		if (done == 0 && !fEnded && fTime != kNoTime
++			&& fPlayedSerial == sSerial) {
++			// Nothing to play yet: the film waits for the sound.
++			sClock.Set(fTime, at);
++			fUnderruns++;
++		}
++	}
++
++	void _Run()
++	{
++		set_thread_priority(find_thread(NULL), B_DISPLAY_PRIORITY);
++		while (!sQuit) {
++			{
++				Locker locker(fMutex);
++				if (fChunks.size() >= kChunks) {
++					fChanged.wait_for(locker, std::chrono::milliseconds(20));
++					continue;
++				}
++			}
++			_Decode();
++		}
++	}
++
++	static bigtime_t _Duration(size_t samples)
++	{
++		return (bigtime_t)(samples / 2) * 1000000 / kOutputRate;
++	}
++
++	/*!	Decodes one packet. */
++	void _Decode()
++	{
++		Packet packet;
++		if (!fQueue.Get(packet, true))
++			return;
++		if (packet.serial != sSerial) {
++			av_packet_free(&packet.packet);
++			return;
++		}
++		if (packet.serial != fSerial) {
++			avcodec_flush_buffers(fCodec);
++			fSerial = packet.serial;
++			fEnded = false;
++		}
++		if (packet.packet == NULL) {
++			fEnded = true;
++			return;
++		}
++
++		Chunk chunk;
++		chunk.time = kNoTime;
++		chunk.serial = packet.serial;
++		avcodec_send_packet(fCodec, packet.packet);
++		av_packet_free(&packet.packet);
++		while (avcodec_receive_frame(fCodec, fFrame) >= 0) {
++			bigtime_t time = to_time(fFrame->best_effort_timestamp,
++				fStream->time_base);
++			// after seeking: the packets start at the key frame before
++			if (time != kNoTime && fSkipTo != kNoTime && time < fSkipTo) {
++				av_frame_unref(fFrame);
++				continue;
++			}
++			if (chunk.samples.empty())
++				chunk.time = time;
++			_Convert(chunk.samples);
++			av_frame_unref(fFrame);
++		}
++		if (!chunk.samples.empty()) {
++			Locker locker(fMutex);
++			fChunks.push_back(std::move(chunk));
++			fSpare.clear();
++		}
++	}
++
++	void _Convert(std::vector<float>& samples)
++	{
++		if (fConverter == NULL) {
++			AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
++			if (swr_alloc_set_opts2(&fConverter, &stereo, AV_SAMPLE_FMT_FLT,
++					kOutputRate, &fFrame->ch_layout,
++					(AVSampleFormat)fFrame->format, fFrame->sample_rate, 0,
++					NULL) < 0
++				|| swr_init(fConverter) < 0) {
++				swr_free(&fConverter);
++				return;
++			}
++		}
++		int room = swr_get_out_samples(fConverter, fFrame->nb_samples);
++		if (room <= 0)
++			return;
++		size_t old = samples.size();
++		samples.resize(old + room * 2);
++		uint8_t* out = (uint8_t*)&samples[old];
++		int got = swr_convert(fConverter, &out, room,
++			(const uint8_t**)fFrame->extended_data, fFrame->nb_samples);
++		samples.resize(old + std::max(got, 0) * 2);
++	}
++
++	AVStream*			fStream;
++	PacketQueue&		fQueue;
++	AVCodecContext*		fCodec;
++	SwrContext*			fConverter;
++	AVFrame*			fFrame;
++	BSoundPlayer*		fPlayer;
++	bigtime_t			fTime;		// of the next sample
++	std::atomic<bigtime_t> fSkipTo;
++	int					fSerial;	// being decoded
++	int					fPlayedSerial;
++	std::mutex			fMutex;		// guards the chunks
++	std::condition_variable fChanged;
++	std::deque<Chunk>	fChunks;
++	std::vector<float>	fSpare;		// freed by the decoding thread
++	size_t				fUsed;		// of the first chunk
++	std::thread			fThread;
++	std::atomic<float>	fVolume;
++	std::atomic<bool>	fPaused;
++	std::atomic<bool>	fEnded;
++	std::atomic<int>	fUnderruns;
++	std::atomic<bigtime_t> fLatency;
++};
++
++
++//	#pragma mark - Refresh
++
++
++/*!	Spreads the pictures evenly over the refreshes of the screen.
++
++	An update is loaded at the next vertical blank. 24 pictures a second on a
++	60 Hz screen take turns staying for two and three refreshes. If a picture is
++	written close to a blank, chance decides which one it makes and the turns get
++	mixed up. So this looks up where the screen is, chooses the blank for every
++	picture, and has it written soon after the one before: the sound, which goes
++	first, may hold it up for some milliseconds.
++*/
++class Refresh {
++public:
++	Refresh() : fPeriod(0), fBlank(0), fMeasured(0), fBias(0) {}
++
++	bool Init()
++	{
++		// Registers of pipe B, which drives the panel, seen from MSVDX's.
++		uint32 vertical = _Read(0x6100c);
++		fLines = ((vertical >> 16) & 0x1fff) + 1;
++		fActive = (vertical & 0x1fff) + 1;
++		if (fLines < 200 || fActive >= fLines || !_Sync())
++			return false;
++
++		// Two blanks, some refreshes apart, give the length of one.
++		bigtime_t first = fBlank;
++		snooze(500000);
++		if (!_Sync())
++			return false;
++		double refreshes = round((fBlank - first) * 60.0 / 1e6);
++		fPeriod = (fBlank - first) / refreshes;
++		if (fPeriod < 10000 || fPeriod > 25000) {
++			fPeriod = 0;
++			return false;
++		}
++		if (sVerbose)
++			printf("screen: %.3f Hz, %d lines\n", 1e6 / fPeriod, fLines);
++		return true;
++	}
++
++	bool IsKnown() const { return fPeriod > 0; }
++
++	void Restart()
++	{
++		fFractions.clear();
++	}
++
++	/*!	Counts the blanks since the first one looked up. */
++	int64 BlankAfter(bigtime_t time) const
++	{
++		return fCount + (int64)ceil((time - fBlank) / fPeriod);
++	}
++
++	/*!	When to write a picture that is due at that time. */
++	bigtime_t When(bigtime_t due)
++	{
++		if (due - fMeasured > 1000000 || due < fMeasured)
++			_Measure();
++
++		double position = (due - fBlank) / fPeriod;
++		fFractions.push_back(position - floor(position));
++		if (fFractions.size() > 10)
++			fFractions.pop_front();
++		if (_Margin(fBias) < 0.06)
++			_ChooseBias();
++
++		int64 blank = (int64)floor(position + fBias);
++		return fBlank + (bigtime_t)((blank - 0.92) * fPeriod);
++	}
++
++private:
++	static uint32 _Read(uint32 offset) { return msvdx_read(offset - 0x50000); }
++
++	/*!	Finds a moment at which a blank started. Reading a line twice makes sure
++		that nobody else ran between that and looking at the clock.
++	*/
++	bool _Sync()
++	{
++		for (int i = 0; i < 50; i++) {
++			bigtime_t before = system_time();
++			int line = _Read(0x71000) & 0x1fff;
++			bigtime_t after = system_time();
++			if (after - before > 30 || line >= fLines)
++				continue;
++			double lineTime = (fPeriod > 0 ? fPeriod : 1e6 / 60) / fLines;
++			int since = (line - fActive + fLines) % fLines;
++			fBlank = before - (bigtime_t)(since * lineTime);
++			fMeasured = before;
++			return true;
++		}
++		return false;
++	}
++
++	void _Measure()
++	{
++		bigtime_t old = fBlank;
++		if (!_Sync())
++			return;
++		// a better length, the longer it runs
++		double refreshes = round((fBlank - old) / fPeriod);
++		fCount += (int64)refreshes;
++		if (refreshes >= 30) {
++			double period = (fBlank - old) / refreshes;
++			if (fabs(period - fPeriod) < fPeriod * 0.002)
++				fPeriod += (period - fPeriod) * 0.2;
++		}
++	}
++
++	/*!	How far the pictures stay away from the point where the choice of the
++		blank changes, in refreshes.
++	*/
++	double _Margin(double bias) const
++	{
++		double margin = 1;
++		for (double fraction : fFractions) {
++			double value = fraction + bias;
++			value -= floor(value);
++			margin = std::min(margin, std::min(value, 1 - value));
++		}
++		return margin;
++	}
++
++	void _ChooseBias()
++	{
++		double best = _Margin(fBias) + 0.03;
++		double bias = fBias;
++		for (int i = 0; i < 20; i++) {
++			double margin = _Margin(i / 20.0);
++			if (margin > best) {
++				best = margin;
++				bias = i / 20.0;
++			}
++		}
++		fBias = bias;
++	}
++
++	int					fLines;
++	int					fActive;
++	double				fPeriod;
++	bigtime_t			fBlank;
++	bigtime_t			fMeasured;
++	double				fBias;
++	int64				fCount = 0;
++	std::deque<double>	fFractions;
++};
++
++
++//	#pragma mark - Screen
++
++
++struct Picture {
++	int			surface;
++	const void*	reference;		// of the hardware decoder, or NULL
++	BRect		visible;
++	bigtime_t	time;
++	int			serial;
++};
++
++
++/*!	The overlay buffers, and the thread that puts them on the screen. */
++class Display {
++public:
++	Display(BWindow* window, BView* view, float pixelAspect)
++		:
++		fWindow(window), fView(view), fPixelAspect(pixelAspect), fHeld(0), fShowing(-1),
++		fFirst(true), fHasSound(false), fPaused(false), fEnded(false),
++		fShown(0), fDropped(0), fLate(0), fStalls(0), fStalled(0)
++	{
++	}
++
++	void Run(bool hardware)
++	{
++		if (hardware && !sBenchmark && !fRefresh.Init())
++			fprintf(stderr, "cannot read the refresh of the screen\n");
++		fThread = std::thread([=] {
++			// It hardly uses the CPU, but has to be on time.
++			set_thread_priority(find_thread(NULL), B_URGENT_DISPLAY_PRIORITY);
++			_Run();
++		});
++	}
++
++	void Join()
++	{
++		if (fThread.joinable())
++			fThread.join();
++	}
++
++	void SetHasSound(bool hasSound) { fHasSound = hasSound; }
++	void SetPaused(bool paused) { fPaused = paused; }
++	void SetEnded(bool ended)
++	{
++		fEnded = ended;
++		if (ended)
++			sReadySerial = (int)sSerial;
++	}
++
++	/*!	Shows the last picture again, after the view got another size. */
++	void Refit() { fRefit = true; }
++
++	/*!	From the view's Draw(): the colour that lets the overlay through. */
++	void Draw()
++	{
++		if (!fKeyFrame.IsValid())
++			return;
++		fView->SetLowColor(fKey);
++		fView->FillRect(fKeyFrame, B_SOLID_LOW);
++	}
++
++	/*!	Waits until all pictures are shown and lets go of the buffers. */
++	bool Prepare(int count)
++	{
++		Locker locker(fMutex);
++		while ((!fPictures.empty() && !sQuit) || fShowing >= 0)
++			fChanged.wait_for(locker, std::chrono::milliseconds(20));
++		_Clear();
++		fBitmaps.clear();
++		return !sQuit && count <= POULSBO_OVERLAY_MAX_BUFFERS;
++	}
++
++	/*!	Another buffer. NULL if there is no overlay. */
++	void* AddBuffer(int width, int height)
++	{
++		Locker locker(fMutex);
++		std::unique_ptr<BBitmap> bitmap(new BBitmap(
++			BRect(0, 0, width - 1, height - 1),
++			B_BITMAP_WILL_OVERLAY
++				| (fBitmaps.empty() ? B_BITMAP_RESERVE_OVERLAY_CHANNEL : 0),
++			POULSBO_NV12));
++		if (bitmap->InitCheck() != B_OK || bitmap->Bits() == NULL
++			|| bitmap->BytesPerRow() != (int32)poulsbo_nv12_stride(width)) {
++			fprintf(stderr, "no overlay buffer %d of %dx%d: %s\n",
++				(int)fBitmaps.size(), width, height,
++				strerror(bitmap->InitCheck()));
++			return NULL;
++		}
++		void* bits = bitmap->Bits();
++		fBitmaps.push_back(std::move(bitmap));
++		return bits;
++	}
++
++	/*!	Queues a picture whose reference is already held. */
++	void Add(const Picture& picture)
++	{
++		Locker locker(fMutex);
++		fHeld++;
++		fPictures.push_back(picture);
++		if (fPictures.size() >= 3)
++			sReadySerial = picture.serial;
++		fChanged.notify_all();
++	}
++
++	/*!	Waits until the decoder may produce more. */
++	void WaitForRoom(int limit)
++	{
++		Locker locker(fMutex);
++		while (fHeld >= limit && !sQuit)
++			fChanged.wait_for(locker, std::chrono::milliseconds(50));
++	}
++
++	/*!	A buffer not in use, for software decoding. */
++	int FreeSurface()
++	{
++		Locker locker(fMutex);
++		while (!sQuit) {
++			for (int i = 0; i < (int)fBitmaps.size(); i++) {
++				bool used = i == fShowing;
++				for (Picture& picture : fPictures)
++					used |= picture.surface == i;
++				for (Picture& picture : fOnScreen)
++					used |= picture.surface == i;
++				if (!used)
++					return i;
++			}
++			fChanged.wait_for(locker, std::chrono::milliseconds(50));
++		}
++		return -1;
++	}
++
++	uint8* Bits(int surface) { return (uint8*)fBitmaps[surface]->Bits(); }
++
++	/*!	Drops everything. The decoder must still exist. */
++	void Release()
++	{
++		Locker locker(fMutex);
++		while (!fPictures.empty())
++			_Drop();
++		_Clear();
++	}
++
++	void DeleteBuffers()
++	{
++		Locker locker(fMutex);
++		fBitmaps.clear();
++	}
++
++	int Shown() const { return fShown; }
++	int Dropped() const { return fDropped; }
++	int Late() const { return fLate; }
++	int Stalls() const { return fStalls; }
++	bigtime_t Stalled() const { return fStalled; }
++
++private:
++	void _Let(const Picture& picture)
++	{
++		if (picture.reference != NULL)
++			rtv_msvdx_release(picture.reference);
++		fHeld--;
++		fChanged.notify_all();
++	}
++
++	void _Drop()
++	{
++		Picture picture = fPictures.front();
++		fPictures.pop_front();
++		_Let(picture);
++	}
++
++	void _Clear()
++	{
++		if (fOnScreen.empty())
++			return;
++		if (fWindow->Lock()) {
++			fView->ClearViewOverlay();
++			fKeyFrame = BRect();
++			fView->Invalidate();
++			fView->Sync();
++			fWindow->Unlock();
++		}
++		for (Picture& picture : fOnScreen)
++			_Let(picture);
++		fOnScreen.clear();
++		fFirst = true;
++	}
++
++	/*!	The part of the view the picture fills, in even coordinates. */
++	BRect _Frame(BRect visible)
++	{
++		BRect bounds = fView->Bounds();
++		float width = bounds.Width() + 1;
++		float height = bounds.Height() + 1;
++		float aspect = (visible.Width() + 1) * fPixelAspect
++			/ (visible.Height() + 1);
++		float pictureWidth = std::min(width, height * aspect);
++		float pictureHeight = std::min(height, width / aspect);
++		int w = (int)pictureWidth & ~1;
++		int h = (int)pictureHeight & ~1;
++		int x = (int)((width - w) / 2) & ~1;
++		int y = (int)((height - h) / 2) & ~1;
++		return BRect(x, y, x + w - 1, y + h - 1);
++	}
++
++	bool _Show(const Picture& picture)
++	{
++		if (!fWindow->Lock())
++			return false;
++		rgb_color key;
++		BRect frame = _Frame(picture.visible);
++		status_t status = fView->SetViewOverlay(
++			fBitmaps[picture.surface].get(), picture.visible,
++			frame, &key, B_FOLLOW_NONE,
++			B_OVERLAY_FILTER_HORIZONTAL | B_OVERLAY_FILTER_VERTICAL
++				| (fFirst ? 0 : B_OVERLAY_TRANSFER_CHANNEL));
++		if (status == B_OK && (fFirst || frame != fKeyFrame)) {
++			fView->SetLowColor(0, 0, 0);
++			fView->FillRect(fView->Bounds(), B_SOLID_LOW);
++			fKey = key;
++			fKeyFrame = frame;
++			Draw();
++		}
++		fView->Sync();
++		fWindow->Unlock();
++		if (status != B_OK) {
++			fprintf(stderr, "cannot show a picture: %s\n", strerror(status));
++			return false;
++		}
++		fFirst = false;
++		return true;
++	}
++
++	void _Run()
++	{
++		int serial = -1;
++		bigtime_t since = 0;
++		Locker locker(fMutex);
++		while (!sQuit) {
++			if (fRefit && (fPaused || fPictures.empty())) {
++				fRefit = false;
++				if (!fOnScreen.empty()) {
++					Picture picture = fOnScreen.back();
++					fShowing = picture.surface;
++					locker.unlock();
++					_Show(picture);
++					locker.lock();
++					fShowing = -1;
++					continue;
++				}
++			}
++			if (fPictures.empty()) {
++				if (fEnded && serial == sSerial) {
++					sTarget.SendMessage(sEndMessage);
++					fEnded = false;
++				}
++				fChanged.wait_for(locker, std::chrono::milliseconds(20));
++				continue;
++			}
++
++			Picture picture = fPictures.front();
++			if (picture.serial != sSerial) {
++				_Drop();
++				continue;
++			}
++
++			bool first = picture.serial != serial;
++			if (!first && !sBenchmark) {
++				if (fPaused) {
++					since = system_time();
++					fChanged.wait_for(locker, std::chrono::milliseconds(20));
++					continue;
++				}
++				bigtime_t now = sClock.Get();
++				if (now == kNoTime) {
++					// The sound sets the clock; do without if it does not.
++					if (!fHasSound || system_time() - since > 3000000) {
++						sReadySerial = picture.serial;
++						sClock.Set(picture.time, system_time());
++					} else {
++						fChanged.wait_for(locker,
++							std::chrono::milliseconds(5));
++					}
++					continue;
++				}
++				bigtime_t early = picture.time - now;
++				if (fRefresh.IsKnown()) {
++					bigtime_t at = system_time();
++					if (picture.time != fPlannedTime
++						|| llabs(at + early - fPlannedDue) > 5000) {
++						fPlannedTime = picture.time;
++						fPlannedDue = at + early;
++						fPlanned = fRefresh.When(fPlannedDue);
++					}
++					// Late is what missed its blank, not its time to write.
++					if (at < fPlanned) {
++						fChanged.wait_for(locker, std::chrono::microseconds(
++							std::min(fPlanned - at, (bigtime_t)20000)));
++						continue;
++					}
++				} else
++				if (early > 2000) {
++					fChanged.wait_for(locker, std::chrono::microseconds(
++						std::min(early - 1000, (bigtime_t)20000)));
++					continue;
++				}
++				if (early < -1000000 && !fHasSound) {
++					// nothing to keep up with: go on from here
++					fStalls++;
++					fStalled += -early;
++					sClock.Set(picture.time, system_time());
++				} else if (early < -40000) {
++					if (fPictures.size() > 1) {
++						fDropped++;
++						_Drop();
++						continue;
++					}
++					fLate++;
++				}
++			}
++
++			serial = picture.serial;
++			if (first) {
++				since = system_time();
++				fRefresh.Restart();
++			}
++			fPictures.pop_front();
++			fShowing = picture.surface;
++			// While this waits for the last update to be loaded, the decoder
++			// must be able to add pictures.
++			locker.unlock();
++			bigtime_t start = system_time();
++			bool shown = _Show(picture);
++			log_entry('p', start, picture.time, system_time() - start);
++			if (fRefresh.IsKnown()) {
++				// how late it was written, and for which blank it was in time
++				log_entry('w', start, start - fPlanned,
++					fRefresh.BlankAfter(system_time()));
++				log_entry('b', start, fRefresh.BlankAfter(fPlanned), 0);
++			}
++			locker.lock();
++			fShowing = -1;
++			if (shown) {
++				fShown++;
++				fOnScreen.push_back(picture);
++			} else
++				_Let(picture);
++			// The new picture is loaded at the next blank. Until then the one
++			// before is on the screen, so keep both.
++			while (fOnScreen.size() > 2) {
++				_Let(fOnScreen.front());
++				fOnScreen.pop_front();
++			}
++		}
++	}
++
++	BWindow*				fWindow;
++	BView*					fView;
++	float					fPixelAspect;
++	std::mutex				fMutex;
++	std::condition_variable	fChanged;
++	std::vector<std::unique_ptr<BBitmap> > fBitmaps;
++	std::deque<Picture>		fPictures;
++	std::deque<Picture>		fOnScreen;
++	int						fHeld;
++	int						fShowing;	// being shown right now, or -1
++	bool					fFirst;
++	std::atomic<bool>		fRefit{false};
++	rgb_color				fKey;		// these two: with the window locked
++	BRect					fKeyFrame;
++	std::atomic<bool>		fHasSound;
++	std::atomic<bool>		fPaused;
++	std::atomic<bool>		fEnded;
++	std::atomic<int>		fShown;
++	std::atomic<int>		fDropped;
++	std::atomic<int>		fLate;
++	std::atomic<int>		fStalls;	// longer than a second
++	std::atomic<bigtime_t>	fStalled;
++	Refresh					fRefresh;
++	bigtime_t				fPlannedTime = kNoTime;
++	bigtime_t				fPlannedDue = 0;
++	bigtime_t				fPlanned = 0;
++	std::thread				fThread;
++};
++
++
++//	#pragma mark - Video
++
++
++class Video {
++public:
++	Video(AVStream* stream, PacketQueue& queue, Display& display)
++		:
++		fStream(stream), fQueue(queue), fDisplay(display), fHardware(NULL),
++		fFilter(NULL), fCodec(NULL), fScaler(NULL), fFrame(av_frame_alloc()),
++		fSurfaceWidth(0), fSurfaceHeight(0), fSerial(0), fSkipTo(kNoTime),
++		fDecodeTime(0), fDecoded(0), fSlowest(0)
++	{
++	}
++
++	~Video()
++	{
++		Join();
++		fDisplay.Release();
++		rtv_msvdx_destroy(fHardware);
++		av_bsf_free(&fFilter);
++		avcodec_free_context(&fCodec);
++		sws_freeContext(fScaler);
++		av_frame_free(&fFrame);
++		// after the decoder, which may write to them until here
++		fDisplay.DeleteBuffers();
++	}
++
++	bool Init(bool allowHardware)
++	{
++		if (allowHardware
++			&& fStream->codecpar->codec_id == AV_CODEC_ID_H264
++			&& _InitHardware())
++			return true;
++		return _InitSoftware();
++	}
++
++	void Run() { fThread = std::thread([=] { _Run(); }); }
++
++	void Join()
++	{
++		if (fThread.joinable())
++			fThread.join();
++	}
++
++	void SkipTo(bigtime_t time) { fSkipTo = time; }
++	bool IsHardware() const { return fHardware != NULL; }
++	int Decoded() const { return fDecoded; }
++	bigtime_t DecodeTime() const { return fDecodeTime; }
++	bigtime_t Slowest() const { return fSlowest; }
++
++private:
++	bool _InitHardware()
++	{
++		if (rtv_msvdx_firmware() == NULL) {
++			fprintf(stderr, "the video decoder's firmware is not installed\n");
++			return false;
++		}
++		const AVBitStreamFilter* filter = av_bsf_get_by_name("h264_mp4toannexb");
++		if (filter == NULL || av_bsf_alloc(filter, &fFilter) < 0
++			|| avcodec_parameters_copy(fFilter->par_in, fStream->codecpar) < 0)
++			return false;
++		fFilter->time_base_in = fStream->time_base;
++		if (av_bsf_init(fFilter) < 0)
++			return false;
++		if (sVerify)
++			_InitSoftware();
++		fHardware = rtv_msvdx_create(_Output, this);
++		if (fHardware == NULL) {
++			fprintf(stderr, "no GMA500 video decoder, or it is in use\n");
++			return false;
++		}
++		static const rtv_msvdx_memory kMemory = { _Prepare, _Memory };
++		rtv_msvdx_set_memory(fHardware, &kMemory);
++		return true;
++	}
++
++	bool _InitSoftware()
++	{
++		const AVCodec* codec
++			= avcodec_find_decoder(fStream->codecpar->codec_id);
++		if (codec == NULL)
++			return false;
++		fCodec = avcodec_alloc_context3(codec);
++		if (fCodec == NULL
++			|| avcodec_parameters_to_context(fCodec, fStream->codecpar) < 0)
++			return false;
++		fCodec->thread_count = sVerify ? 1 : 0;
++		return avcodec_open2(fCodec, codec, NULL) >= 0;
++	}
++
++	static int _Prepare(void* cookie, int count)
++	{
++		Video* self = (Video*)cookie;
++		if (sVerbose)
++			printf("%d surfaces\n", count);
++		return self->fDisplay.Prepare(count) ? 0 : -1;
++	}
++
++	static void* _Memory(void* cookie, int width, int height, int stride,
++		int chromaOffset, int size)
++	{
++		if (stride != (int)poulsbo_nv12_stride(width)
++			|| chromaOffset != stride * (int)poulsbo_nv12_lines(height))
++			return NULL;
++		return ((Video*)cookie)->fDisplay.AddBuffer(width, height);
++	}
++
++	static void _Output(void* cookie, const rtv_msvdx_picture* from)
++	{
++		Video* self = (Video*)cookie;
++		self->fDecoded++;
++		if (self->_Skip(from->pts)) {
++			if (sVerify)
++				self->_Verify(from, false);
++			return;
++		}
++		if (sVerify)
++			self->_Verify(from, true);
++		Picture picture;
++		picture.surface = from->surface;
++		picture.reference = from->reference;
++		picture.visible = BRect(from->visible_x, from->visible_y,
++			from->visible_x + from->visible_width - 1,
++			from->visible_y + from->visible_height - 1);
++		picture.time = from->pts;
++		picture.serial = self->fSerial;
++		rtv_msvdx_hold(from->reference);
++		self->fDisplay.Add(picture);
++	}
++
++	/*!	Compares a picture with what libavcodec makes of it, and says how much
++		it differs from the one before.
++	*/
++	void _Verify(const rtv_msvdx_picture* from, bool wanted)
++	{
++		AVFrame* frame = NULL;
++		while (!fReference.empty()) {
++			frame = fReference.front();
++			fReference.pop_front();
++			if (frame->pts >= from->pts)
++				break;
++			av_frame_free(&frame);
++		}
++		if (frame == NULL || frame->pts != from->pts) {
++			printf("V %lld no picture to compare with\n", (long long)from->pts);
++			av_frame_free(&frame);
++			return;
++		}
++		if (wanted) {
++			int stride = poulsbo_nv12_stride(from->coded_width);
++			int lines = poulsbo_nv12_lines(from->coded_height);
++			uint8* bits = fDisplay.Bits(from->surface);
++			poulsbo_write_back(bits, stride * (lines + lines / 2));
++			int width = from->visible_width;
++			int height = from->visible_height;
++			int bad = 0, worst = 0, badChroma = 0;
++			long long change = 0, detail = 0;
++			std::vector<uint8> luma(width * height);
++			for (int y = 0; y < height; y++) {
++				const uint8* a = bits + (y + from->visible_y) * stride
++					+ from->visible_x;
++				const uint8* b = frame->data[0] + y * frame->linesize[0];
++				for (int x = 0; x < width; x++) {
++					int difference = abs(a[x] - b[x]);
++					bad += difference != 0;
++					worst = std::max(worst, difference);
++					if (x > 0)
++						detail += abs(b[x] - b[x - 1]);
++				}
++				memcpy(&luma[y * width], a, width);
++				if (fLastLuma.size() == luma.size()) {
++					const uint8* c = &fLastLuma[y * width];
++					for (int x = 0; x < width; x++)
++						change += abs(a[x] - c[x]);
++				}
++			}
++			for (int y = 0; y < height / 2; y++) {
++				const uint8* a = bits + stride * lines + (y + from->visible_y / 2)
++					* stride + from->visible_x;
++				const uint8* u = frame->data[1] + y * frame->linesize[1];
++				const uint8* v = frame->data[2] + y * frame->linesize[2];
++				for (int x = 0; x < width / 2; x++)
++					badChroma += a[2 * x] != u[x] || a[2 * x + 1] != v[x];
++			}
++			double count = (double)width * height;
++			printf("V %lld type %c wrong %d worst %d chroma %d change %.3f "
++				"detail %.3f bytes %d\n", (long long)from->pts,
++				av_get_picture_type_char(frame->pict_type), bad, worst,
++				badChroma, change / count, detail / count, frame->pkt_size);
++			fflush(stdout);
++			if (sDumpPath != NULL && from->pts / 2000000 != fLastDump) {
++				fLastDump = from->pts / 2000000;
++				char name[B_PATH_NAME_LENGTH];
++				snprintf(name, sizeof(name), "%s/%06lld.pgm", sDumpPath,
++					(long long)from->pts / 1000);
++				FILE* file = fopen(name, "wb");
++				if (file != NULL) {
++					fprintf(file, "P5 %d %d 255\n", width, height);
++					fwrite(luma.data(), 1, luma.size(), file);
++					fclose(file);
++				}
++			}
++			fLastLuma.swap(luma);
++		}
++		av_frame_free(&frame);
++	}
++
++	void _DecodeReference(AVPacket* packet, bigtime_t time)
++	{
++		AVPacket* copy = packet != NULL ? av_packet_clone(packet) : NULL;
++		if (copy != NULL)
++			copy->pts = time;
++		avcodec_send_packet(fCodec, copy);
++		av_packet_free(&copy);
++		while (AVFrame* frame = av_frame_alloc()) {
++			if (avcodec_receive_frame(fCodec, frame) < 0) {
++				av_frame_free(&frame);
++				break;
++			}
++			fReference.push_back(frame);
++		}
++	}
++
++	/*!	After seeking, the pictures from the key frame on are not wanted. */
++	bool _Skip(bigtime_t time)
++	{
++		return fSkipTo != kNoTime && time != kNoTime && time < fSkipTo;
++	}
++
++	void _Run()
++	{
++		while (!sQuit) {
++			fDisplay.WaitForRoom(kMaxHeld);
++			Packet packet;
++			if (!fQueue.Get(packet, true))
++				continue;
++			if (packet.serial != sSerial) {
++				av_packet_free(&packet.packet);
++				continue;
++			}
++			if (packet.serial != fSerial) {
++				fSerial = packet.serial;
++				if (fHardware != NULL) {
++					av_bsf_flush(fFilter);
++					rtv_msvdx_reset(fHardware);
++					if (sVerify)
++						avcodec_flush_buffers(fCodec);
++				} else
++					avcodec_flush_buffers(fCodec);
++			}
++
++			bool ok = fHardware != NULL
++				? _DecodeHardware(packet.packet) : _DecodeSoftware(packet.packet);
++			bool end = packet.packet == NULL;
++			av_packet_free(&packet.packet);
++			if (!ok && !sQuit) {
++				fprintf(stderr, "cannot decode this video%s\n",
++					fHardware != NULL
++						? " in hardware; try --software" : "");
++				sFailed = true;
++				sTarget.SendMessage(sEndMessage);
++				return;
++			}
++			if (end)
++				fDisplay.SetEnded(true);
++		}
++	}
++
++	void _Count(bigtime_t start)
++	{
++		bigtime_t took = system_time() - start;
++		fDecodeTime += took;
++		if (took > fSlowest)
++			fSlowest = took;
++		log_entry('d', start, took, fQueue.Size());
++	}
++
++	bool _DecodeHardware(AVPacket* packet)
++	{
++		if (packet == NULL) {
++			if (sVerify)
++				_DecodeReference(NULL, 0);
++			return rtv_msvdx_drain(fHardware) == 0;
++		}
++		bigtime_t time = to_time(packet->pts != AV_NOPTS_VALUE
++			? packet->pts : packet->dts, fStream->time_base);
++		if (sVerify)
++			_DecodeReference(packet, time);
++		if (av_bsf_send_packet(fFilter, packet) < 0)
++			return false;
++		while (av_bsf_receive_packet(fFilter, packet) >= 0) {
++			bigtime_t start = system_time();
++			int error = rtv_msvdx_decode(fHardware, packet->data, packet->size,
++				time);
++			_Count(start);
++			av_packet_unref(packet);
++			if (error != 0)
++				return false;
++		}
++		return true;
++	}
++
++	bool _DecodeSoftware(AVPacket* packet)
++	{
++		bigtime_t start = system_time();
++		if (avcodec_send_packet(fCodec, packet) < 0)
++			return packet == NULL || fDecoded > 0;
++		while (!sQuit && avcodec_receive_frame(fCodec, fFrame) >= 0) {
++			fDecoded++;
++			bigtime_t time = to_time(fFrame->best_effort_timestamp,
++				fStream->time_base);
++			bool ok = _Skip(time) || _Convert(time);
++			av_frame_unref(fFrame);
++			if (!ok)
++				return false;
++		}
++		_Count(start);
++		return true;
++	}
++
++	bool _Convert(bigtime_t time)
++	{
++		int width = std::min(fFrame->width, 1920) & ~1;
++		int height = std::min(fFrame->height, 1080) & ~1;
++		if (width != fSurfaceWidth || height != fSurfaceHeight) {
++			if (!fDisplay.Prepare(kMaxHeld + 2))
++				return false;
++			for (int i = 0; i < kMaxHeld + 2; i++) {
++				if (fDisplay.AddBuffer(width, height) == NULL)
++					return false;
++			}
++			fSurfaceWidth = width;
++			fSurfaceHeight = height;
++		}
++		fScaler = sws_getCachedContext(fScaler, fFrame->width, fFrame->height,
++			(AVPixelFormat)fFrame->format, width, height, AV_PIX_FMT_NV12,
++			SWS_FAST_BILINEAR, NULL, NULL, NULL);
++		int surface = fDisplay.FreeSurface();
++		if (fScaler == NULL || surface < 0)
++			return false;
++
++		int stride = poulsbo_nv12_stride(width);
++		int lines = poulsbo_nv12_lines(height);
++		uint8* bits = fDisplay.Bits(surface);
++		uint8_t* planes[4] = { bits, bits + stride * lines, NULL, NULL };
++		int strides[4] = { stride, stride, 0, 0 };
++		sws_scale(fScaler, fFrame->data, fFrame->linesize, 0, fFrame->height,
++			planes, strides);
++		poulsbo_write_back(bits, stride * (lines + height / 2));
++
++		Picture picture;
++		picture.surface = surface;
++		picture.reference = NULL;
++		picture.visible = BRect(0, 0, width - 1, height - 1);
++		picture.time = time;
++		picture.serial = fSerial;
++		fDisplay.Add(picture);
++		return true;
++	}
++
++	AVStream*		fStream;
++	PacketQueue&	fQueue;
++	Display&		fDisplay;
++	rtv_msvdx*		fHardware;
++	AVBSFContext*	fFilter;
++	AVCodecContext*	fCodec;
++	SwsContext*		fScaler;
++	AVFrame*		fFrame;
++	std::deque<AVFrame*> fReference;	// --verify
++	std::vector<uint8> fLastLuma;
++	bigtime_t		fLastDump = -1;
++	int				fSurfaceWidth;
++	int				fSurfaceHeight;
++	int				fSerial;
++	std::atomic<bigtime_t> fSkipTo;
++	std::atomic<bigtime_t> fDecodeTime;
++	std::atomic<int> fDecoded;
++	std::atomic<bigtime_t> fSlowest;
++	std::thread		fThread;
++};
++
++
++#endif	// PLAYBACK_H
+diff --git a/src/apps/poulsboplayer/PoulsboPlayer.cpp b/src/apps/poulsboplayer/PoulsboPlayer.cpp
+index 5c10a73be0..dae5bcbf2e 100644
+--- a/src/apps/poulsboplayer/PoulsboPlayer.cpp
++++ b/src/apps/poulsboplayer/PoulsboPlayer.cpp
+@@ -2,1531 +2,14 @@
+  * Copyright 2026, RenkuOS contributors.
+  * SPDX-License-Identifier: MIT
+  *
+- * PoulsboPlayer: full screen video for the Intel GMA500.
+- *
+- * H.264 is decoded by the chipset's video decoder straight into the buffers of
+- * the video overlay, so no picture is ever touched by the CPU. Everything else
+- * is decoded in software into the same kind of buffer.
+- *
+- * Threads: one reader per input, one for video decoding, one for display; the
+- * sound comes out of BSoundPlayer's callback, whose position is the clock.
++ * PoulsboPlayer: full screen video for the Intel GMA500. See Playback.h.
+  */
+ 
+ 
+-#include <atomic>
+-#include <condition_variable>
+-#include <deque>
+-#include <memory>
+-#include <mutex>
+-#include <thread>
+-#include <vector>
+-
+-#include <math.h>
+-#include <stdio.h>
+-#include <stdlib.h>
+-#include <string.h>
+-
+ #include <Application.h>
+-#include <Bitmap.h>
+ #include <Screen.h>
+-#include <SoundPlayer.h>
+-#include <View.h>
+-#include <Window.h>
+-
+-#include <poulsbo_overlay.h>
+-
+-extern "C" {
+-#include <libavcodec/avcodec.h>
+-#include <libavcodec/bsf.h>
+-#include <libavformat/avformat.h>
+-#include <libavutil/opt.h>
+-#include <libswresample/swresample.h>
+-#include <libswscale/swscale.h>
+-
+-#include "msvdx/hw/msvdx.h"
+-}
+-
+-#include "msvdx/rtv_msvdx.h"
+-
+-
+-static const bigtime_t kNoTime = INT64_MIN;
+-static const int kMaxHeld = 5;		// pictures outside of the decoder
+-static const int kOutputRate = 48000;
+-
+-typedef std::unique_lock<std::mutex> Locker;
+-
+-static std::atomic<bool> sQuit(false);
+-static std::atomic<bool> sFailed(false);
+-static std::atomic<int> sReadySerial(-1);	// that has pictures to show
+-static std::atomic<int> sSerial(0);	// counts seeks: tells old data from new
+-static bool sBenchmark = false;
+-static bool sVerbose = false;
+-static bool sVerify = false;
+-static const char* sDumpPath = NULL;
+-
+-/*!	--log: when what was shown, and how far the sound moved the clock. */
+-struct LogEntry {
+-	std::atomic<char> what;	// 'p'icture, 'c'lock, ...
+-	bigtime_t	at;
+-	bigtime_t	time;
+-	bigtime_t	value;		// picture: time _Show() took, clock: correction
+-};
+-static const int kLogSize = 40000;
+-static LogEntry* sLog = NULL;
+-static std::atomic<int> sLogCount(0);
+-
+-
+-static void
+-log_entry(char what, bigtime_t at, bigtime_t time, bigtime_t value)
+-{
+-	if (sLog == NULL)
+-		return;
+-	int index = sLogCount++;
+-	if (index < kLogSize) {
+-		sLog[index].at = at;
+-		sLog[index].time = time;
+-		sLog[index].value = value;
+-		sLog[index].what = what;	// last: it is complete now
+-	}
+-}
+-
+-
+-/*!	Writes the log while the film runs, so that it survives a crash. */
+-static void
+-write_log(const char* path)
+-{
+-	set_thread_priority(find_thread(NULL), B_LOW_PRIORITY);
+-	FILE* file = strcmp(path, "-") == 0 ? stdout : fopen(path, "w");
+-	if (file == NULL)
+-		return;
+-	int next = 0;
+-	bool last;
+-	do {
+-		last = sQuit;
+-		while (next < kLogSize && sLog[next].what != 0) {
+-			LogEntry& entry = sLog[next++];
+-			fprintf(file, "%c %lld %lld %lld\n", entry.what.load(),
+-				(long long)entry.at, (long long)entry.time,
+-				(long long)entry.value);
+-		}
+-		fflush(file);
+-		snooze(300000);
+-	} while (!last);
+-	if (file != stdout)
+-		fclose(file);
+-}
+-
+-
+-static bigtime_t
+-cpu_time()
+-{
+-	system_info info;
+-	get_system_info(&info);
+-	std::vector<cpu_info> cpus(info.cpu_count);
+-	get_cpu_info(0, info.cpu_count, cpus.data());
+-	bigtime_t active = 0;
+-	for (cpu_info& cpu : cpus)
+-		active += cpu.active_time;
+-	return active / info.cpu_count;
+-}
+-
+-
+-static int
+-interrupted(void*)
+-{
+-	return sQuit ? 1 : 0;
+-}
+-
+-
+-//	#pragma mark - PacketQueue
+-
+-
+-struct Packet {
+-	AVPacket*	packet;		// NULL: the end of the stream
+-	int			serial;
+-};
+-
+-
+-class PacketQueue {
+-public:
+-	explicit PacketQueue(size_t limit) : fLimit(limit), fSize(0) {}
+-	~PacketQueue() { Flush(); }
+-
+-	/*!	Takes the packet over. Waits while the queue is full. */
+-	void Put(AVPacket* packet, int serial)
+-	{
+-		Locker locker(fMutex);
+-		while (fSize > fLimit && !sQuit && serial == sSerial)
+-			fChanged.wait_for(locker, std::chrono::milliseconds(50));
+-		if (sQuit || serial != sSerial) {
+-			av_packet_free(&packet);
+-			return;
+-		}
+-		fPackets.push_back({packet, serial});
+-		fSize += packet != NULL ? packet->size + sizeof(AVPacket) : 0;
+-		fChanged.notify_all();
+-	}
+-
+-	bool Get(Packet& packet, bool wait)
+-	{
+-		Locker locker(fMutex);
+-		while (fPackets.empty()) {
+-			if (!wait || sQuit)
+-				return false;
+-			fChanged.wait_for(locker, std::chrono::milliseconds(50));
+-		}
+-		packet = fPackets.front();
+-		fPackets.pop_front();
+-		if (packet.packet != NULL)
+-			fSize -= packet.packet->size + sizeof(AVPacket);
+-		fChanged.notify_all();
+-		return true;
+-	}
+-
+-	size_t Size()
+-	{
+-		Locker locker(fMutex);
+-		return fSize;
+-	}
+-
+-	void Flush()
+-	{
+-		Locker locker(fMutex);
+-		for (Packet& packet : fPackets)
+-			av_packet_free(&packet.packet);
+-		fPackets.clear();
+-		fSize = 0;
+-		fChanged.notify_all();
+-	}
+-
+-private:
+-	std::mutex				fMutex;
+-	std::condition_variable	fChanged;
+-	std::deque<Packet>		fPackets;
+-	size_t					fLimit;
+-	size_t					fSize;
+-};
+-
+-
+-//	#pragma mark - Clock
+-
+-
+-/*!	The time in the film. Runs with the system's clock between corrections. */
+-class Clock {
+-public:
+-	Clock() : fTime(kNoTime), fAt(0), fPaused(false) {}
+-
+-	void Set(bigtime_t time, bigtime_t at)
+-	{
+-		Locker locker(fMutex);
+-		if (time != kNoTime && fTime != kNoTime && !fPaused)
+-			{
+-			bigtime_t correction = time - (fTime + at - fAt);
+-			log_entry('c', system_time(), time, correction);
+-			// The estimates of the latency are not exact: follow them slowly.
+-			if (llabs(correction) < 30000)
+-				time -= correction * 15 / 16;
+-			}
+-		fTime = time;
+-		fAt = at;
+-	}
+-
+-	void Invalidate() { Set(kNoTime, 0); }
+-
+-	bigtime_t Get()
+-	{
+-		Locker locker(fMutex);
+-		return _Get();
+-	}
+-
+-	void SetPaused(bool paused)
+-	{
+-		Locker locker(fMutex);
+-		if (paused == fPaused)
+-			return;
+-		bigtime_t time = _Get();
+-		fPaused = paused;
+-		if (time != kNoTime) {
+-			fTime = time;
+-			fAt = system_time();
+-		}
+-	}
+-
+-private:
+-	bigtime_t _Get()
+-	{
+-		if (fTime == kNoTime || fPaused)
+-			return fTime;
+-		return fTime + system_time() - fAt;
+-	}
+-
+-	std::mutex	fMutex;
+-	bigtime_t	fTime;
+-	bigtime_t	fAt;
+-	bool		fPaused;
+-};
+-
+-
+-static Clock sClock;
+-
+-
+-//	#pragma mark - Input
+-
+-
+-class Input {
+-public:
+-	Input() : fContext(NULL), fVideo(-1), fAudio(-1), fSeekTo(kNoTime) {}
+-
+-	~Input()
+-	{
+-		Join();
+-		avformat_close_input(&fContext);
+-	}
+-
+-	bool Open(const char* url)
+-	{
+-		fContext = avformat_alloc_context();
+-		if (fContext == NULL)
+-			return false;
+-		fContext->interrupt_callback.callback = interrupted;
+-		AVDictionary* options = NULL;
+-		if (strncmp(url, "http", 4) == 0) {
+-			av_dict_set(&options, "reconnect", "1", 0);
+-			av_dict_set(&options, "reconnect_streamed", "1", 0);
+-			av_dict_set(&options, "reconnect_delay_max", "5", 0);
+-		}
+-		int error = avformat_open_input(&fContext, url, NULL, &options);
+-		av_dict_free(&options);
+-		if (error >= 0)
+-			error = avformat_find_stream_info(fContext, NULL);
+-		if (error < 0) {
+-			char text[AV_ERROR_MAX_STRING_SIZE];
+-			av_strerror(error, text, sizeof(text));
+-			// The addresses of streams are long and carry access tokens.
+-			fprintf(stderr, "cannot open %.60s: %s\n", url, text);
+-			return false;
+-		}
+-		return true;
+-	}
+-
+-	AVStream* Find(AVMediaType type)
+-	{
+-		int index = av_find_best_stream(fContext, type, -1, -1, NULL, 0);
+-		if (index < 0)
+-			return NULL;
+-		(type == AVMEDIA_TYPE_VIDEO ? fVideo : fAudio) = index;
+-		return fContext->streams[index];
+-	}
+-
+-	bigtime_t Duration() const { return fContext->duration; }
+-	bigtime_t StartTime() const
+-	{
+-		return fContext->start_time == AV_NOPTS_VALUE
+-			? 0 : fContext->start_time;
+-	}
+-
+-	void Run(PacketQueue* video, PacketQueue* audio)
+-	{
+-		for (unsigned i = 0; i < fContext->nb_streams; i++) {
+-			if ((int)i != fVideo && (int)i != fAudio)
+-				fContext->streams[i]->discard = AVDISCARD_ALL;
+-		}
+-		fThread = std::thread([=] { _Read(video, audio); });
+-	}
+-
+-	void Seek(bigtime_t time) { fSeekTo = time; }
+-
+-	void Join()
+-	{
+-		if (fThread.joinable())
+-			fThread.join();
+-	}
+-
+-private:
+-	void _Read(PacketQueue* video, PacketQueue* audio)
+-	{
+-		int serial = sSerial;
+-		bool ended = false;
+-		while (!sQuit) {
+-			bigtime_t seek = fSeekTo.exchange(kNoTime);
+-			if (seek != kNoTime) {
+-				serial = sSerial;
+-				ended = false;
+-				if (avformat_seek_file(fContext, -1, INT64_MIN, seek, seek, 0)
+-						< 0)
+-					fprintf(stderr, "cannot seek here\n");
+-			}
+-			if (ended) {
+-				snooze(20000);
+-				continue;
+-			}
+-
+-			AVPacket* packet = av_packet_alloc();
+-			int error = av_read_frame(fContext, packet);
+-			if (error == AVERROR(EAGAIN)) {
+-				av_packet_free(&packet);
+-				snooze(5000);
+-				continue;
+-			}
+-			if (error < 0) {
+-				av_packet_free(&packet);
+-				if (error != AVERROR_EOF && !sQuit) {
+-					char text[AV_ERROR_MAX_STRING_SIZE];
+-					av_strerror(error, text, sizeof(text));
+-					fprintf(stderr, "reading stopped: %s\n", text);
+-				}
+-				if (fVideo >= 0)
+-					video->Put(NULL, serial);
+-				if (fAudio >= 0)
+-					audio->Put(NULL, serial);
+-				ended = true;
+-			} else if (packet->stream_index == fVideo)
+-				video->Put(packet, serial);
+-			else if (packet->stream_index == fAudio)
+-				audio->Put(packet, serial);
+-			else
+-				av_packet_free(&packet);
+-		}
+-	}
+-
+-	AVFormatContext*		fContext;
+-	int						fVideo;
+-	int						fAudio;
+-	std::atomic<bigtime_t>	fSeekTo;
+-	std::thread				fThread;
+-};
+-
+-
+-static bigtime_t
+-to_time(int64_t value, AVRational base)
+-{
+-	return value == AV_NOPTS_VALUE
+-		? kNoTime : av_rescale_q(value, base, AVRational{1, 1000000});
+-}
+-
+-
+-//	#pragma mark - Sound
+ 
+-
+-class Sound {
+-	struct Chunk {
+-		bigtime_t			time;		// of the first sample
+-		int					serial;
+-		std::vector<float>	samples;
+-	};
+-	static const size_t kChunks = 24;	// about half a second
+-
+-public:
+-	Sound(AVStream* stream, PacketQueue& queue)
+-		:
+-		fStream(stream), fQueue(queue), fCodec(NULL), fConverter(NULL),
+-		fFrame(av_frame_alloc()), fPlayer(NULL), fTime(kNoTime),
+-		fSkipTo(kNoTime), fSerial(-1),
+-		fPlayedSerial(-1), fUsed(0), fVolume(1), fPaused(false), fEnded(false), fUnderruns(0),
+-		fLatency(0)
+-	{
+-	}
+-
+-	~Sound()
+-	{
+-		if (fPlayer != NULL)
+-			fPlayer->Stop();
+-		delete fPlayer;
+-		if (fThread.joinable())
+-			fThread.join();
+-		swr_free(&fConverter);
+-		avcodec_free_context(&fCodec);
+-		av_frame_free(&fFrame);
+-	}
+-
+-	bool Start()
+-	{
+-		const AVCodec* codec
+-			= avcodec_find_decoder(fStream->codecpar->codec_id);
+-		if (codec == NULL)
+-			return false;
+-		fCodec = avcodec_alloc_context3(codec);
+-		if (fCodec == NULL
+-			|| avcodec_parameters_to_context(fCodec, fStream->codecpar) < 0
+-			|| avcodec_open2(fCodec, codec, NULL) < 0)
+-			return false;
+-
+-		media_raw_audio_format format = media_raw_audio_format::wildcard;
+-		format.frame_rate = kOutputRate;
+-		format.channel_count = 2;
+-		format.format = media_raw_audio_format::B_AUDIO_FLOAT;
+-		format.byte_order = B_MEDIA_HOST_ENDIAN;
+-		format.buffer_size = 2048 * 2 * sizeof(float);
+-		fPlayer = new BSoundPlayer(&format, "PoulsboPlayer", _Play, NULL, this);
+-		if (fPlayer->InitCheck() != B_OK || fPlayer->Start() != B_OK)
+-			return false;
+-		UpdateLatency();
+-		fThread = std::thread([=] { _Run(); });
+-		return true;
+-	}
+-
+-	/*!	Not from the callback: the thread that calls it is the one that answers.
+-	*/
+-	void UpdateLatency()
+-	{
+-		bigtime_t latency = fPlayer->Latency();
+-		if (latency >= 0 && latency < 2000000)
+-			fLatency = latency;
+-	}
+-
+-	void SetPaused(bool paused) { fPaused = paused; }
+-	int Underruns() const { return fUnderruns; }
+-	void SkipTo(bigtime_t time) { fSkipTo = time; }
+-
+-	void ChangeVolume(float by)
+-	{
+-		fVolume = std::max(0.0f, std::min(1.0f, fVolume + by));
+-	}
+-
+-private:
+-	static void _Play(void* cookie, void* buffer, size_t size,
+-		const media_raw_audio_format& format)
+-	{
+-		((Sound*)cookie)->_Fill((float*)buffer, size / sizeof(float));
+-	}
+-
+-	/*!	Runs before almost everything else in the system, so it only copies. */
+-	void _Fill(float* out, size_t count)
+-	{
+-		memset(out, 0, count * sizeof(float));
+-		if (fPaused || sReadySerial != sSerial)
+-			return;
+-
+-		bigtime_t at = system_time() + fLatency;
+-		size_t done = 0;
+-		bool timed = false;
+-		Locker locker(fMutex);
+-		while (done < count && !fChunks.empty()) {
+-			Chunk& chunk = fChunks.front();
+-			if (chunk.serial != sSerial || fUsed == chunk.samples.size()) {
+-				fSpare.swap(chunk.samples);
+-				fChunks.pop_front();
+-				fUsed = 0;
+-				fChanged.notify_all();
+-				continue;
+-			}
+-			if (fUsed == 0 && chunk.time != kNoTime)
+-				fTime = chunk.time;
+-			if (!timed && fTime != kNoTime) {
+-				sClock.Set(fTime - _Duration(done), at);
+-				timed = true;
+-			}
+-			size_t now = std::min(count - done, chunk.samples.size() - fUsed);
+-			float volume = fVolume;
+-			for (size_t i = 0; i < now; i++)
+-				out[done + i] = chunk.samples[fUsed + i] * volume;
+-			done += now;
+-			fUsed += now;
+-			if (fTime != kNoTime)
+-				fTime += _Duration(now);
+-			fPlayedSerial = chunk.serial;
+-		}
+-		if (done == 0 && !fEnded && fTime != kNoTime
+-			&& fPlayedSerial == sSerial) {
+-			// Nothing to play yet: the film waits for the sound.
+-			sClock.Set(fTime, at);
+-			fUnderruns++;
+-		}
+-	}
+-
+-	void _Run()
+-	{
+-		set_thread_priority(find_thread(NULL), B_DISPLAY_PRIORITY);
+-		while (!sQuit) {
+-			{
+-				Locker locker(fMutex);
+-				if (fChunks.size() >= kChunks) {
+-					fChanged.wait_for(locker, std::chrono::milliseconds(20));
+-					continue;
+-				}
+-			}
+-			_Decode();
+-		}
+-	}
+-
+-	static bigtime_t _Duration(size_t samples)
+-	{
+-		return (bigtime_t)(samples / 2) * 1000000 / kOutputRate;
+-	}
+-
+-	/*!	Decodes one packet. */
+-	void _Decode()
+-	{
+-		Packet packet;
+-		if (!fQueue.Get(packet, true))
+-			return;
+-		if (packet.serial != sSerial) {
+-			av_packet_free(&packet.packet);
+-			return;
+-		}
+-		if (packet.serial != fSerial) {
+-			avcodec_flush_buffers(fCodec);
+-			fSerial = packet.serial;
+-			fEnded = false;
+-		}
+-		if (packet.packet == NULL) {
+-			fEnded = true;
+-			return;
+-		}
+-
+-		Chunk chunk;
+-		chunk.time = kNoTime;
+-		chunk.serial = packet.serial;
+-		avcodec_send_packet(fCodec, packet.packet);
+-		av_packet_free(&packet.packet);
+-		while (avcodec_receive_frame(fCodec, fFrame) >= 0) {
+-			bigtime_t time = to_time(fFrame->best_effort_timestamp,
+-				fStream->time_base);
+-			// after seeking: the packets start at the key frame before
+-			if (time != kNoTime && fSkipTo != kNoTime && time < fSkipTo) {
+-				av_frame_unref(fFrame);
+-				continue;
+-			}
+-			if (chunk.samples.empty())
+-				chunk.time = time;
+-			_Convert(chunk.samples);
+-			av_frame_unref(fFrame);
+-		}
+-		if (!chunk.samples.empty()) {
+-			Locker locker(fMutex);
+-			fChunks.push_back(std::move(chunk));
+-			fSpare.clear();
+-		}
+-	}
+-
+-	void _Convert(std::vector<float>& samples)
+-	{
+-		if (fConverter == NULL) {
+-			AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+-			if (swr_alloc_set_opts2(&fConverter, &stereo, AV_SAMPLE_FMT_FLT,
+-					kOutputRate, &fFrame->ch_layout,
+-					(AVSampleFormat)fFrame->format, fFrame->sample_rate, 0,
+-					NULL) < 0
+-				|| swr_init(fConverter) < 0) {
+-				swr_free(&fConverter);
+-				return;
+-			}
+-		}
+-		int room = swr_get_out_samples(fConverter, fFrame->nb_samples);
+-		if (room <= 0)
+-			return;
+-		size_t old = samples.size();
+-		samples.resize(old + room * 2);
+-		uint8_t* out = (uint8_t*)&samples[old];
+-		int got = swr_convert(fConverter, &out, room,
+-			(const uint8_t**)fFrame->extended_data, fFrame->nb_samples);
+-		samples.resize(old + std::max(got, 0) * 2);
+-	}
+-
+-	AVStream*			fStream;
+-	PacketQueue&		fQueue;
+-	AVCodecContext*		fCodec;
+-	SwrContext*			fConverter;
+-	AVFrame*			fFrame;
+-	BSoundPlayer*		fPlayer;
+-	bigtime_t			fTime;		// of the next sample
+-	std::atomic<bigtime_t> fSkipTo;
+-	int					fSerial;	// being decoded
+-	int					fPlayedSerial;
+-	std::mutex			fMutex;		// guards the chunks
+-	std::condition_variable fChanged;
+-	std::deque<Chunk>	fChunks;
+-	std::vector<float>	fSpare;		// freed by the decoding thread
+-	size_t				fUsed;		// of the first chunk
+-	std::thread			fThread;
+-	std::atomic<float>	fVolume;
+-	std::atomic<bool>	fPaused;
+-	std::atomic<bool>	fEnded;
+-	std::atomic<int>	fUnderruns;
+-	std::atomic<bigtime_t> fLatency;
+-};
+-
+-
+-//	#pragma mark - Refresh
+-
+-
+-/*!	Spreads the pictures evenly over the refreshes of the screen.
+-
+-	An update is loaded at the next vertical blank. 24 pictures a second on a
+-	60 Hz screen take turns staying for two and three refreshes. If a picture is
+-	written close to a blank, chance decides which one it makes and the turns get
+-	mixed up. So this looks up where the screen is, chooses the blank for every
+-	picture, and has it written soon after the one before: the sound, which goes
+-	first, may hold it up for some milliseconds.
+-*/
+-class Refresh {
+-public:
+-	Refresh() : fPeriod(0), fBlank(0), fMeasured(0), fBias(0) {}
+-
+-	bool Init()
+-	{
+-		// Registers of pipe B, which drives the panel, seen from MSVDX's.
+-		uint32 vertical = _Read(0x6100c);
+-		fLines = ((vertical >> 16) & 0x1fff) + 1;
+-		fActive = (vertical & 0x1fff) + 1;
+-		if (fLines < 200 || fActive >= fLines || !_Sync())
+-			return false;
+-
+-		// Two blanks, some refreshes apart, give the length of one.
+-		bigtime_t first = fBlank;
+-		snooze(500000);
+-		if (!_Sync())
+-			return false;
+-		double refreshes = round((fBlank - first) * 60.0 / 1e6);
+-		fPeriod = (fBlank - first) / refreshes;
+-		if (fPeriod < 10000 || fPeriod > 25000) {
+-			fPeriod = 0;
+-			return false;
+-		}
+-		if (sVerbose)
+-			printf("screen: %.3f Hz, %d lines\n", 1e6 / fPeriod, fLines);
+-		return true;
+-	}
+-
+-	bool IsKnown() const { return fPeriod > 0; }
+-
+-	void Restart()
+-	{
+-		fFractions.clear();
+-	}
+-
+-	/*!	Counts the blanks since the first one looked up. */
+-	int64 BlankAfter(bigtime_t time) const
+-	{
+-		return fCount + (int64)ceil((time - fBlank) / fPeriod);
+-	}
+-
+-	/*!	When to write a picture that is due at that time. */
+-	bigtime_t When(bigtime_t due)
+-	{
+-		if (due - fMeasured > 1000000 || due < fMeasured)
+-			_Measure();
+-
+-		double position = (due - fBlank) / fPeriod;
+-		fFractions.push_back(position - floor(position));
+-		if (fFractions.size() > 10)
+-			fFractions.pop_front();
+-		if (_Margin(fBias) < 0.06)
+-			_ChooseBias();
+-
+-		int64 blank = (int64)floor(position + fBias);
+-		return fBlank + (bigtime_t)((blank - 0.92) * fPeriod);
+-	}
+-
+-private:
+-	static uint32 _Read(uint32 offset) { return msvdx_read(offset - 0x50000); }
+-
+-	/*!	Finds a moment at which a blank started. Reading a line twice makes sure
+-		that nobody else ran between that and looking at the clock.
+-	*/
+-	bool _Sync()
+-	{
+-		for (int i = 0; i < 50; i++) {
+-			bigtime_t before = system_time();
+-			int line = _Read(0x71000) & 0x1fff;
+-			bigtime_t after = system_time();
+-			if (after - before > 30 || line >= fLines)
+-				continue;
+-			double lineTime = (fPeriod > 0 ? fPeriod : 1e6 / 60) / fLines;
+-			int since = (line - fActive + fLines) % fLines;
+-			fBlank = before - (bigtime_t)(since * lineTime);
+-			fMeasured = before;
+-			return true;
+-		}
+-		return false;
+-	}
+-
+-	void _Measure()
+-	{
+-		bigtime_t old = fBlank;
+-		if (!_Sync())
+-			return;
+-		// a better length, the longer it runs
+-		double refreshes = round((fBlank - old) / fPeriod);
+-		fCount += (int64)refreshes;
+-		if (refreshes >= 30) {
+-			double period = (fBlank - old) / refreshes;
+-			if (fabs(period - fPeriod) < fPeriod * 0.002)
+-				fPeriod += (period - fPeriod) * 0.2;
+-		}
+-	}
+-
+-	/*!	How far the pictures stay away from the point where the choice of the
+-		blank changes, in refreshes.
+-	*/
+-	double _Margin(double bias) const
+-	{
+-		double margin = 1;
+-		for (double fraction : fFractions) {
+-			double value = fraction + bias;
+-			value -= floor(value);
+-			margin = std::min(margin, std::min(value, 1 - value));
+-		}
+-		return margin;
+-	}
+-
+-	void _ChooseBias()
+-	{
+-		double best = _Margin(fBias) + 0.03;
+-		double bias = fBias;
+-		for (int i = 0; i < 20; i++) {
+-			double margin = _Margin(i / 20.0);
+-			if (margin > best) {
+-				best = margin;
+-				bias = i / 20.0;
+-			}
+-		}
+-		fBias = bias;
+-	}
+-
+-	int					fLines;
+-	int					fActive;
+-	double				fPeriod;
+-	bigtime_t			fBlank;
+-	bigtime_t			fMeasured;
+-	double				fBias;
+-	int64				fCount = 0;
+-	std::deque<double>	fFractions;
+-};
+-
+-
+-//	#pragma mark - Screen
+-
+-
+-struct Picture {
+-	int			surface;
+-	const void*	reference;		// of the hardware decoder, or NULL
+-	BRect		visible;
+-	bigtime_t	time;
+-	int			serial;
+-};
+-
+-
+-/*!	The overlay buffers, and the thread that puts them on the screen. */
+-class Display {
+-public:
+-	Display(BWindow* window, BView* view, float pixelAspect)
+-		:
+-		fWindow(window), fView(view), fPixelAspect(pixelAspect), fHeld(0), fShowing(-1),
+-		fFirst(true), fHasSound(false), fPaused(false), fEnded(false),
+-		fShown(0), fDropped(0), fLate(0), fStalls(0), fStalled(0)
+-	{
+-	}
+-
+-	void Run(bool hardware)
+-	{
+-		if (hardware && !sBenchmark && !fRefresh.Init())
+-			fprintf(stderr, "cannot read the refresh of the screen\n");
+-		fThread = std::thread([=] {
+-			// It hardly uses the CPU, but has to be on time.
+-			set_thread_priority(find_thread(NULL), B_URGENT_DISPLAY_PRIORITY);
+-			_Run();
+-		});
+-	}
+-
+-	void Join()
+-	{
+-		if (fThread.joinable())
+-			fThread.join();
+-	}
+-
+-	void SetHasSound(bool hasSound) { fHasSound = hasSound; }
+-	void SetPaused(bool paused) { fPaused = paused; }
+-	void SetEnded(bool ended)
+-	{
+-		fEnded = ended;
+-		if (ended)
+-			sReadySerial = (int)sSerial;
+-	}
+-
+-	/*!	Waits until all pictures are shown and lets go of the buffers. */
+-	bool Prepare(int count)
+-	{
+-		Locker locker(fMutex);
+-		while ((!fPictures.empty() && !sQuit) || fShowing >= 0)
+-			fChanged.wait_for(locker, std::chrono::milliseconds(20));
+-		_Clear();
+-		fBitmaps.clear();
+-		return !sQuit && count <= POULSBO_OVERLAY_MAX_BUFFERS;
+-	}
+-
+-	/*!	Another buffer. NULL if there is no overlay. */
+-	void* AddBuffer(int width, int height)
+-	{
+-		Locker locker(fMutex);
+-		std::unique_ptr<BBitmap> bitmap(new BBitmap(
+-			BRect(0, 0, width - 1, height - 1),
+-			B_BITMAP_WILL_OVERLAY
+-				| (fBitmaps.empty() ? B_BITMAP_RESERVE_OVERLAY_CHANNEL : 0),
+-			POULSBO_NV12));
+-		if (bitmap->InitCheck() != B_OK || bitmap->Bits() == NULL
+-			|| bitmap->BytesPerRow() != (int32)poulsbo_nv12_stride(width)) {
+-			fprintf(stderr, "no overlay buffer %d of %dx%d: %s\n",
+-				(int)fBitmaps.size(), width, height,
+-				strerror(bitmap->InitCheck()));
+-			return NULL;
+-		}
+-		void* bits = bitmap->Bits();
+-		fBitmaps.push_back(std::move(bitmap));
+-		return bits;
+-	}
+-
+-	/*!	Queues a picture whose reference is already held. */
+-	void Add(const Picture& picture)
+-	{
+-		Locker locker(fMutex);
+-		fHeld++;
+-		fPictures.push_back(picture);
+-		if (fPictures.size() >= 3)
+-			sReadySerial = picture.serial;
+-		fChanged.notify_all();
+-	}
+-
+-	/*!	Waits until the decoder may produce more. */
+-	void WaitForRoom(int limit)
+-	{
+-		Locker locker(fMutex);
+-		while (fHeld >= limit && !sQuit)
+-			fChanged.wait_for(locker, std::chrono::milliseconds(50));
+-	}
+-
+-	/*!	A buffer not in use, for software decoding. */
+-	int FreeSurface()
+-	{
+-		Locker locker(fMutex);
+-		while (!sQuit) {
+-			for (int i = 0; i < (int)fBitmaps.size(); i++) {
+-				bool used = i == fShowing;
+-				for (Picture& picture : fPictures)
+-					used |= picture.surface == i;
+-				for (Picture& picture : fOnScreen)
+-					used |= picture.surface == i;
+-				if (!used)
+-					return i;
+-			}
+-			fChanged.wait_for(locker, std::chrono::milliseconds(50));
+-		}
+-		return -1;
+-	}
+-
+-	uint8* Bits(int surface) { return (uint8*)fBitmaps[surface]->Bits(); }
+-
+-	/*!	Drops everything. The decoder must still exist. */
+-	void Release()
+-	{
+-		Locker locker(fMutex);
+-		while (!fPictures.empty())
+-			_Drop();
+-		_Clear();
+-	}
+-
+-	void DeleteBuffers()
+-	{
+-		Locker locker(fMutex);
+-		fBitmaps.clear();
+-	}
+-
+-	int Shown() const { return fShown; }
+-	int Dropped() const { return fDropped; }
+-	int Late() const { return fLate; }
+-	int Stalls() const { return fStalls; }
+-	bigtime_t Stalled() const { return fStalled; }
+-
+-private:
+-	void _Let(const Picture& picture)
+-	{
+-		if (picture.reference != NULL)
+-			rtv_msvdx_release(picture.reference);
+-		fHeld--;
+-		fChanged.notify_all();
+-	}
+-
+-	void _Drop()
+-	{
+-		Picture picture = fPictures.front();
+-		fPictures.pop_front();
+-		_Let(picture);
+-	}
+-
+-	void _Clear()
+-	{
+-		if (fOnScreen.empty())
+-			return;
+-		if (fWindow->Lock()) {
+-			fView->ClearViewOverlay();
+-			fView->Sync();
+-			fWindow->Unlock();
+-		}
+-		for (Picture& picture : fOnScreen)
+-			_Let(picture);
+-		fOnScreen.clear();
+-		fFirst = true;
+-	}
+-
+-	/*!	The part of the view the picture fills, in even coordinates. */
+-	BRect _Frame(BRect visible)
+-	{
+-		BRect bounds = fView->Bounds();
+-		float width = bounds.Width() + 1;
+-		float height = bounds.Height() + 1;
+-		float aspect = (visible.Width() + 1) * fPixelAspect
+-			/ (visible.Height() + 1);
+-		float pictureWidth = std::min(width, height * aspect);
+-		float pictureHeight = std::min(height, width / aspect);
+-		int w = (int)pictureWidth & ~1;
+-		int h = (int)pictureHeight & ~1;
+-		int x = (int)((width - w) / 2) & ~1;
+-		int y = (int)((height - h) / 2) & ~1;
+-		return BRect(x, y, x + w - 1, y + h - 1);
+-	}
+-
+-	bool _Show(const Picture& picture)
+-	{
+-		if (!fWindow->Lock())
+-			return false;
+-		rgb_color key;
+-		status_t status = fView->SetViewOverlay(
+-			fBitmaps[picture.surface].get(), picture.visible,
+-			_Frame(picture.visible), &key, B_FOLLOW_NONE,
+-			B_OVERLAY_FILTER_HORIZONTAL | B_OVERLAY_FILTER_VERTICAL
+-				| (fFirst ? 0 : B_OVERLAY_TRANSFER_CHANNEL));
+-		if (status == B_OK && fFirst) {
+-			fView->SetLowColor(key);
+-			fView->FillRect(_Frame(picture.visible), B_SOLID_LOW);
+-		}
+-		fView->Sync();
+-		fWindow->Unlock();
+-		if (status != B_OK) {
+-			fprintf(stderr, "cannot show a picture: %s\n", strerror(status));
+-			return false;
+-		}
+-		fFirst = false;
+-		return true;
+-	}
+-
+-	void _Run()
+-	{
+-		int serial = -1;
+-		bigtime_t since = 0;
+-		Locker locker(fMutex);
+-		while (!sQuit) {
+-			if (fPictures.empty()) {
+-				if (fEnded && serial == sSerial) {
+-					be_app->PostMessage(B_QUIT_REQUESTED);
+-					fEnded = false;
+-				}
+-				fChanged.wait_for(locker, std::chrono::milliseconds(20));
+-				continue;
+-			}
+-
+-			Picture picture = fPictures.front();
+-			if (picture.serial != sSerial) {
+-				_Drop();
+-				continue;
+-			}
+-
+-			bool first = picture.serial != serial;
+-			if (!first && !sBenchmark) {
+-				if (fPaused) {
+-					since = system_time();
+-					fChanged.wait_for(locker, std::chrono::milliseconds(20));
+-					continue;
+-				}
+-				bigtime_t now = sClock.Get();
+-				if (now == kNoTime) {
+-					// The sound sets the clock; do without if it does not.
+-					if (!fHasSound || system_time() - since > 3000000) {
+-						sReadySerial = picture.serial;
+-						sClock.Set(picture.time, system_time());
+-					} else {
+-						fChanged.wait_for(locker,
+-							std::chrono::milliseconds(5));
+-					}
+-					continue;
+-				}
+-				bigtime_t early = picture.time - now;
+-				if (fRefresh.IsKnown()) {
+-					bigtime_t at = system_time();
+-					if (picture.time != fPlannedTime
+-						|| llabs(at + early - fPlannedDue) > 5000) {
+-						fPlannedTime = picture.time;
+-						fPlannedDue = at + early;
+-						fPlanned = fRefresh.When(fPlannedDue);
+-					}
+-					// Late is what missed its blank, not its time to write.
+-					if (at < fPlanned) {
+-						fChanged.wait_for(locker, std::chrono::microseconds(
+-							std::min(fPlanned - at, (bigtime_t)20000)));
+-						continue;
+-					}
+-				} else
+-				if (early > 2000) {
+-					fChanged.wait_for(locker, std::chrono::microseconds(
+-						std::min(early - 1000, (bigtime_t)20000)));
+-					continue;
+-				}
+-				if (early < -1000000 && !fHasSound) {
+-					// nothing to keep up with: go on from here
+-					fStalls++;
+-					fStalled += -early;
+-					sClock.Set(picture.time, system_time());
+-				} else if (early < -40000) {
+-					if (fPictures.size() > 1) {
+-						fDropped++;
+-						_Drop();
+-						continue;
+-					}
+-					fLate++;
+-				}
+-			}
+-
+-			serial = picture.serial;
+-			if (first) {
+-				since = system_time();
+-				fRefresh.Restart();
+-			}
+-			fPictures.pop_front();
+-			fShowing = picture.surface;
+-			// While this waits for the last update to be loaded, the decoder
+-			// must be able to add pictures.
+-			locker.unlock();
+-			bigtime_t start = system_time();
+-			bool shown = _Show(picture);
+-			log_entry('p', start, picture.time, system_time() - start);
+-			if (fRefresh.IsKnown()) {
+-				// how late it was written, and for which blank it was in time
+-				log_entry('w', start, start - fPlanned,
+-					fRefresh.BlankAfter(system_time()));
+-				log_entry('b', start, fRefresh.BlankAfter(fPlanned), 0);
+-			}
+-			locker.lock();
+-			fShowing = -1;
+-			if (shown) {
+-				fShown++;
+-				fOnScreen.push_back(picture);
+-			} else
+-				_Let(picture);
+-			// The new picture is loaded at the next blank. Until then the one
+-			// before is on the screen, so keep both.
+-			while (fOnScreen.size() > 2) {
+-				_Let(fOnScreen.front());
+-				fOnScreen.pop_front();
+-			}
+-		}
+-	}
+-
+-	BWindow*				fWindow;
+-	BView*					fView;
+-	float					fPixelAspect;
+-	std::mutex				fMutex;
+-	std::condition_variable	fChanged;
+-	std::vector<std::unique_ptr<BBitmap> > fBitmaps;
+-	std::deque<Picture>		fPictures;
+-	std::deque<Picture>		fOnScreen;
+-	int						fHeld;
+-	int						fShowing;	// being shown right now, or -1
+-	bool					fFirst;
+-	std::atomic<bool>		fHasSound;
+-	std::atomic<bool>		fPaused;
+-	std::atomic<bool>		fEnded;
+-	std::atomic<int>		fShown;
+-	std::atomic<int>		fDropped;
+-	std::atomic<int>		fLate;
+-	std::atomic<int>		fStalls;	// longer than a second
+-	std::atomic<bigtime_t>	fStalled;
+-	Refresh					fRefresh;
+-	bigtime_t				fPlannedTime = kNoTime;
+-	bigtime_t				fPlannedDue = 0;
+-	bigtime_t				fPlanned = 0;
+-	std::thread				fThread;
+-};
+-
+-
+-//	#pragma mark - Video
+-
+-
+-class Video {
+-public:
+-	Video(AVStream* stream, PacketQueue& queue, Display& display)
+-		:
+-		fStream(stream), fQueue(queue), fDisplay(display), fHardware(NULL),
+-		fFilter(NULL), fCodec(NULL), fScaler(NULL), fFrame(av_frame_alloc()),
+-		fSurfaceWidth(0), fSurfaceHeight(0), fSerial(0), fSkipTo(kNoTime),
+-		fDecodeTime(0), fDecoded(0), fSlowest(0)
+-	{
+-	}
+-
+-	~Video()
+-	{
+-		Join();
+-		fDisplay.Release();
+-		rtv_msvdx_destroy(fHardware);
+-		av_bsf_free(&fFilter);
+-		avcodec_free_context(&fCodec);
+-		sws_freeContext(fScaler);
+-		av_frame_free(&fFrame);
+-		// after the decoder, which may write to them until here
+-		fDisplay.DeleteBuffers();
+-	}
+-
+-	bool Init(bool allowHardware)
+-	{
+-		if (allowHardware
+-			&& fStream->codecpar->codec_id == AV_CODEC_ID_H264
+-			&& _InitHardware())
+-			return true;
+-		return _InitSoftware();
+-	}
+-
+-	void Run() { fThread = std::thread([=] { _Run(); }); }
+-
+-	void Join()
+-	{
+-		if (fThread.joinable())
+-			fThread.join();
+-	}
+-
+-	void SkipTo(bigtime_t time) { fSkipTo = time; }
+-	bool IsHardware() const { return fHardware != NULL; }
+-	int Decoded() const { return fDecoded; }
+-	bigtime_t DecodeTime() const { return fDecodeTime; }
+-	bigtime_t Slowest() const { return fSlowest; }
+-
+-private:
+-	bool _InitHardware()
+-	{
+-		if (rtv_msvdx_firmware() == NULL) {
+-			fprintf(stderr, "the video decoder's firmware is not installed\n");
+-			return false;
+-		}
+-		const AVBitStreamFilter* filter = av_bsf_get_by_name("h264_mp4toannexb");
+-		if (filter == NULL || av_bsf_alloc(filter, &fFilter) < 0
+-			|| avcodec_parameters_copy(fFilter->par_in, fStream->codecpar) < 0)
+-			return false;
+-		fFilter->time_base_in = fStream->time_base;
+-		if (av_bsf_init(fFilter) < 0)
+-			return false;
+-		if (sVerify)
+-			_InitSoftware();
+-		fHardware = rtv_msvdx_create(_Output, this);
+-		if (fHardware == NULL) {
+-			fprintf(stderr, "no GMA500 video decoder, or it is in use\n");
+-			return false;
+-		}
+-		static const rtv_msvdx_memory kMemory = { _Prepare, _Memory };
+-		rtv_msvdx_set_memory(fHardware, &kMemory);
+-		return true;
+-	}
+-
+-	bool _InitSoftware()
+-	{
+-		const AVCodec* codec
+-			= avcodec_find_decoder(fStream->codecpar->codec_id);
+-		if (codec == NULL)
+-			return false;
+-		fCodec = avcodec_alloc_context3(codec);
+-		if (fCodec == NULL
+-			|| avcodec_parameters_to_context(fCodec, fStream->codecpar) < 0)
+-			return false;
+-		fCodec->thread_count = sVerify ? 1 : 0;
+-		return avcodec_open2(fCodec, codec, NULL) >= 0;
+-	}
+-
+-	static int _Prepare(void* cookie, int count)
+-	{
+-		Video* self = (Video*)cookie;
+-		if (sVerbose)
+-			printf("%d surfaces\n", count);
+-		return self->fDisplay.Prepare(count) ? 0 : -1;
+-	}
+-
+-	static void* _Memory(void* cookie, int width, int height, int stride,
+-		int chromaOffset, int size)
+-	{
+-		if (stride != (int)poulsbo_nv12_stride(width)
+-			|| chromaOffset != stride * (int)poulsbo_nv12_lines(height))
+-			return NULL;
+-		return ((Video*)cookie)->fDisplay.AddBuffer(width, height);
+-	}
+-
+-	static void _Output(void* cookie, const rtv_msvdx_picture* from)
+-	{
+-		Video* self = (Video*)cookie;
+-		self->fDecoded++;
+-		if (self->_Skip(from->pts)) {
+-			if (sVerify)
+-				self->_Verify(from, false);
+-			return;
+-		}
+-		if (sVerify)
+-			self->_Verify(from, true);
+-		Picture picture;
+-		picture.surface = from->surface;
+-		picture.reference = from->reference;
+-		picture.visible = BRect(from->visible_x, from->visible_y,
+-			from->visible_x + from->visible_width - 1,
+-			from->visible_y + from->visible_height - 1);
+-		picture.time = from->pts;
+-		picture.serial = self->fSerial;
+-		rtv_msvdx_hold(from->reference);
+-		self->fDisplay.Add(picture);
+-	}
+-
+-	/*!	Compares a picture with what libavcodec makes of it, and says how much
+-		it differs from the one before.
+-	*/
+-	void _Verify(const rtv_msvdx_picture* from, bool wanted)
+-	{
+-		AVFrame* frame = NULL;
+-		while (!fReference.empty()) {
+-			frame = fReference.front();
+-			fReference.pop_front();
+-			if (frame->pts >= from->pts)
+-				break;
+-			av_frame_free(&frame);
+-		}
+-		if (frame == NULL || frame->pts != from->pts) {
+-			printf("V %lld no picture to compare with\n", (long long)from->pts);
+-			av_frame_free(&frame);
+-			return;
+-		}
+-		if (wanted) {
+-			int stride = poulsbo_nv12_stride(from->coded_width);
+-			int lines = poulsbo_nv12_lines(from->coded_height);
+-			uint8* bits = fDisplay.Bits(from->surface);
+-			poulsbo_write_back(bits, stride * (lines + lines / 2));
+-			int width = from->visible_width;
+-			int height = from->visible_height;
+-			int bad = 0, worst = 0, badChroma = 0;
+-			long long change = 0, detail = 0;
+-			std::vector<uint8> luma(width * height);
+-			for (int y = 0; y < height; y++) {
+-				const uint8* a = bits + (y + from->visible_y) * stride
+-					+ from->visible_x;
+-				const uint8* b = frame->data[0] + y * frame->linesize[0];
+-				for (int x = 0; x < width; x++) {
+-					int difference = abs(a[x] - b[x]);
+-					bad += difference != 0;
+-					worst = std::max(worst, difference);
+-					if (x > 0)
+-						detail += abs(b[x] - b[x - 1]);
+-				}
+-				memcpy(&luma[y * width], a, width);
+-				if (fLastLuma.size() == luma.size()) {
+-					const uint8* c = &fLastLuma[y * width];
+-					for (int x = 0; x < width; x++)
+-						change += abs(a[x] - c[x]);
+-				}
+-			}
+-			for (int y = 0; y < height / 2; y++) {
+-				const uint8* a = bits + stride * lines + (y + from->visible_y / 2)
+-					* stride + from->visible_x;
+-				const uint8* u = frame->data[1] + y * frame->linesize[1];
+-				const uint8* v = frame->data[2] + y * frame->linesize[2];
+-				for (int x = 0; x < width / 2; x++)
+-					badChroma += a[2 * x] != u[x] || a[2 * x + 1] != v[x];
+-			}
+-			double count = (double)width * height;
+-			printf("V %lld type %c wrong %d worst %d chroma %d change %.3f "
+-				"detail %.3f bytes %d\n", (long long)from->pts,
+-				av_get_picture_type_char(frame->pict_type), bad, worst,
+-				badChroma, change / count, detail / count, frame->pkt_size);
+-			fflush(stdout);
+-			if (sDumpPath != NULL && from->pts / 2000000 != fLastDump) {
+-				fLastDump = from->pts / 2000000;
+-				char name[B_PATH_NAME_LENGTH];
+-				snprintf(name, sizeof(name), "%s/%06lld.pgm", sDumpPath,
+-					(long long)from->pts / 1000);
+-				FILE* file = fopen(name, "wb");
+-				if (file != NULL) {
+-					fprintf(file, "P5 %d %d 255\n", width, height);
+-					fwrite(luma.data(), 1, luma.size(), file);
+-					fclose(file);
+-				}
+-			}
+-			fLastLuma.swap(luma);
+-		}
+-		av_frame_free(&frame);
+-	}
+-
+-	void _DecodeReference(AVPacket* packet, bigtime_t time)
+-	{
+-		AVPacket* copy = packet != NULL ? av_packet_clone(packet) : NULL;
+-		if (copy != NULL)
+-			copy->pts = time;
+-		avcodec_send_packet(fCodec, copy);
+-		av_packet_free(&copy);
+-		while (AVFrame* frame = av_frame_alloc()) {
+-			if (avcodec_receive_frame(fCodec, frame) < 0) {
+-				av_frame_free(&frame);
+-				break;
+-			}
+-			fReference.push_back(frame);
+-		}
+-	}
+-
+-	/*!	After seeking, the pictures from the key frame on are not wanted. */
+-	bool _Skip(bigtime_t time)
+-	{
+-		return fSkipTo != kNoTime && time != kNoTime && time < fSkipTo;
+-	}
+-
+-	void _Run()
+-	{
+-		while (!sQuit) {
+-			fDisplay.WaitForRoom(kMaxHeld);
+-			Packet packet;
+-			if (!fQueue.Get(packet, true))
+-				continue;
+-			if (packet.serial != sSerial) {
+-				av_packet_free(&packet.packet);
+-				continue;
+-			}
+-			if (packet.serial != fSerial) {
+-				fSerial = packet.serial;
+-				if (fHardware != NULL) {
+-					av_bsf_flush(fFilter);
+-					rtv_msvdx_reset(fHardware);
+-					if (sVerify)
+-						avcodec_flush_buffers(fCodec);
+-				} else
+-					avcodec_flush_buffers(fCodec);
+-			}
+-
+-			bool ok = fHardware != NULL
+-				? _DecodeHardware(packet.packet) : _DecodeSoftware(packet.packet);
+-			bool end = packet.packet == NULL;
+-			av_packet_free(&packet.packet);
+-			if (!ok && !sQuit) {
+-				fprintf(stderr, "cannot decode this video%s\n",
+-					fHardware != NULL
+-						? " in hardware; try --software" : "");
+-				sFailed = true;
+-				be_app->PostMessage(B_QUIT_REQUESTED);
+-				return;
+-			}
+-			if (end)
+-				fDisplay.SetEnded(true);
+-		}
+-	}
+-
+-	void _Count(bigtime_t start)
+-	{
+-		bigtime_t took = system_time() - start;
+-		fDecodeTime += took;
+-		if (took > fSlowest)
+-			fSlowest = took;
+-		log_entry('d', start, took, fQueue.Size());
+-	}
+-
+-	bool _DecodeHardware(AVPacket* packet)
+-	{
+-		if (packet == NULL) {
+-			if (sVerify)
+-				_DecodeReference(NULL, 0);
+-			return rtv_msvdx_drain(fHardware) == 0;
+-		}
+-		bigtime_t time = to_time(packet->pts != AV_NOPTS_VALUE
+-			? packet->pts : packet->dts, fStream->time_base);
+-		if (sVerify)
+-			_DecodeReference(packet, time);
+-		if (av_bsf_send_packet(fFilter, packet) < 0)
+-			return false;
+-		while (av_bsf_receive_packet(fFilter, packet) >= 0) {
+-			bigtime_t start = system_time();
+-			int error = rtv_msvdx_decode(fHardware, packet->data, packet->size,
+-				time);
+-			_Count(start);
+-			av_packet_unref(packet);
+-			if (error != 0)
+-				return false;
+-		}
+-		return true;
+-	}
+-
+-	bool _DecodeSoftware(AVPacket* packet)
+-	{
+-		bigtime_t start = system_time();
+-		if (avcodec_send_packet(fCodec, packet) < 0)
+-			return packet == NULL || fDecoded > 0;
+-		while (!sQuit && avcodec_receive_frame(fCodec, fFrame) >= 0) {
+-			fDecoded++;
+-			bigtime_t time = to_time(fFrame->best_effort_timestamp,
+-				fStream->time_base);
+-			bool ok = _Skip(time) || _Convert(time);
+-			av_frame_unref(fFrame);
+-			if (!ok)
+-				return false;
+-		}
+-		_Count(start);
+-		return true;
+-	}
+-
+-	bool _Convert(bigtime_t time)
+-	{
+-		int width = std::min(fFrame->width, 1920) & ~1;
+-		int height = std::min(fFrame->height, 1080) & ~1;
+-		if (width != fSurfaceWidth || height != fSurfaceHeight) {
+-			if (!fDisplay.Prepare(kMaxHeld + 2))
+-				return false;
+-			for (int i = 0; i < kMaxHeld + 2; i++) {
+-				if (fDisplay.AddBuffer(width, height) == NULL)
+-					return false;
+-			}
+-			fSurfaceWidth = width;
+-			fSurfaceHeight = height;
+-		}
+-		fScaler = sws_getCachedContext(fScaler, fFrame->width, fFrame->height,
+-			(AVPixelFormat)fFrame->format, width, height, AV_PIX_FMT_NV12,
+-			SWS_FAST_BILINEAR, NULL, NULL, NULL);
+-		int surface = fDisplay.FreeSurface();
+-		if (fScaler == NULL || surface < 0)
+-			return false;
+-
+-		int stride = poulsbo_nv12_stride(width);
+-		int lines = poulsbo_nv12_lines(height);
+-		uint8* bits = fDisplay.Bits(surface);
+-		uint8_t* planes[4] = { bits, bits + stride * lines, NULL, NULL };
+-		int strides[4] = { stride, stride, 0, 0 };
+-		sws_scale(fScaler, fFrame->data, fFrame->linesize, 0, fFrame->height,
+-			planes, strides);
+-		poulsbo_write_back(bits, stride * (lines + height / 2));
+-
+-		Picture picture;
+-		picture.surface = surface;
+-		picture.reference = NULL;
+-		picture.visible = BRect(0, 0, width - 1, height - 1);
+-		picture.time = time;
+-		picture.serial = fSerial;
+-		fDisplay.Add(picture);
+-		return true;
+-	}
+-
+-	AVStream*		fStream;
+-	PacketQueue&	fQueue;
+-	Display&		fDisplay;
+-	rtv_msvdx*		fHardware;
+-	AVBSFContext*	fFilter;
+-	AVCodecContext*	fCodec;
+-	SwsContext*		fScaler;
+-	AVFrame*		fFrame;
+-	std::deque<AVFrame*> fReference;	// --verify
+-	std::vector<uint8> fLastLuma;
+-	bigtime_t		fLastDump = -1;
+-	int				fSurfaceWidth;
+-	int				fSurfaceHeight;
+-	int				fSerial;
+-	std::atomic<bigtime_t> fSkipTo;
+-	std::atomic<bigtime_t> fDecodeTime;
+-	std::atomic<int> fDecoded;
+-	std::atomic<bigtime_t> fSlowest;
+-	std::thread		fThread;
+-};
++#include "Playback.h"
+ 
+ 
+ //	#pragma mark - user interface
+@@ -1888,6 +371,7 @@ main(int argc, char** argv)
+ 
+ 	av_log_set_level(sVerbose ? AV_LOG_WARNING : AV_LOG_ERROR);
+ 	Player player;
++	sTarget = be_app_messenger;
+ 	std::thread logThread;
+ 	if (sLog != NULL)
+ 		logThread = std::thread(write_log, logPath);
+diff --git a/src/apps/tubeview/Jamfile b/src/apps/tubeview/Jamfile
+new file mode 100644
+index 0000000000..558cbc9535
+--- /dev/null
++++ b/src/apps/tubeview/Jamfile
+@@ -0,0 +1,70 @@
++# SPDX-License-Identifier: MIT
++
++SubDir HAIKU_TOP src apps tubeview ;
++
++local decoder = [ FDirName $(HAIKU_TOP) src apps poulsboplayer msvdx ] ;
++
++local sources =
++	TubeView.cpp
++
++	# the video decoder: registers, firmware, psb_video's command buffers
++	msvdx.c
++	msvdx_decode.c
++	psb_H264.c
++	psb_cmdbuf.c
++	psb_cmdbuf_host.c
++
++	# the H.264 parser and reference picture management, from Chromium
++	h264_parser.cpp
++	h264_poc.cpp
++	h264_bit_reader.cpp
++	h264_level_limits.cpp
++	h264_dpb.cpp
++	codec_picture.cpp
++	h264_decoder.cpp
++	rtv_shim.cpp
++	rtv_msvdx.cpp
++;
++
++# Imported code, compiled as its own Makefile does.
++SubDirCcFlags -std=gnu99 -w ;
++SubDirC++Flags -std=gnu++17 -Wno-multichar -Wno-error ;
++
++# The imported C++ needs a current compiler: only for the first architecture
++# that has one, like WebPositive.
++local architectureObject ;
++for architectureObject in [ MultiArchSubDirSetup x86 ] {
++	on $(architectureObject) {
++		if ! [ FIsBuildFeatureEnabled ffmpeg ] {
++			continue ;
++		}
++
++		SEARCH_SOURCE += [ FDirName $(decoder) ] ;
++		SEARCH_SOURCE += [ FDirName $(decoder) hw ] ;
++		SEARCH_SOURCE += [ FDirName $(decoder) hw psb ] ;
++		SEARCH_SOURCE += [ FDirName $(decoder) chromium media video ] ;
++		SEARCH_SOURCE += [ FDirName $(decoder) chromium media gpu ] ;
++		SEARCH_SOURCE += [ FDirName $(decoder) shim ] ;
++
++		UseBuildFeatureHeaders ffmpeg ;
++		Includes [ FGristFiles $(sources) ]
++			: [ BuildFeatureAttribute ffmpeg : headers ] ;
++		UsePrivateHeaders drivers ;
++		UsePrivateHeaders [ FDirName graphics poulsbo ] ;
++		UseHeaders [ FDirName $(decoder) shim ] : true ;
++		UseHeaders [ FDirName $(decoder) chromium ] : true ;
++		UseHeaders $(decoder) : true ;
++		UseHeaders [ FDirName $(decoder) hw ] : true ;
++		UseHeaders [ FDirName $(decoder) hw hwdefs ] : true ;
++		UseHeaders [ FDirName $(decoder) hw psb ] : true ;
++
++		Application TubeView :
++			$(sources)
++			:
++			[ BuildFeatureAttribute ffmpeg : libraries ]
++			be game media translation
++			[ TargetLibstdc++ ]
++			: TubeView.rdef
++		;
++	}
++}
+diff --git a/src/apps/tubeview/TubeView.cpp b/src/apps/tubeview/TubeView.cpp
+new file mode 100644
+index 0000000000..aac9d830b8
+--- /dev/null
++++ b/src/apps/tubeview/TubeView.cpp
+@@ -0,0 +1,1368 @@
++/*
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ *
++ * TubeView: finds and plays YouTube's videos on the Intel GMA500. The results
++ * are on the left, the video is on the right or fills the screen.
++ *
++ * tubeview_helper.py talks to YouTube, ../poulsboplayer/Playback.h plays.
++ */
++
++
++#include <algorithm>
++#include <string>
++
++#include <errno.h>
++#include <signal.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <Application.h>
++#include <Button.h>
++#include <Cursor.h>
++#include <File.h>
++#include <FindDirectory.h>
++#include <LayoutBuilder.h>
++#include <ListView.h>
++#include <Looper.h>
++#include <MenuField.h>
++#include <MenuItem.h>
++#include <MessageRunner.h>
++#include <Path.h>
++#include <PopUpMenu.h>
++#include <Roster.h>
++#include <Screen.h>
++#include <ScrollView.h>
++#include <Slider.h>
++#include <String.h>
++#include <StringView.h>
++#include <TextControl.h>
++#include <TranslationUtils.h>
++#include <WindowScreen.h>
++
++#include "../poulsboplayer/Playback.h"
++
++
++static const char* kSignature = "application/x-vnd.RenkuOS-TubeView";
++static const float kPictureWidth = 112;
++static const float kPictureHeight = 63;
++
++enum {
++	kMsgSearch = 'srch',
++	kMsgChosen = 'chos',
++	kMsgQuality = 'qual',
++	kMsgPause = 'paus',
++	kMsgSkip = 'skip',
++	kMsgStop = 'stop',
++	kMsgFullScreen = 'full',
++	kMsgSeek = 'seek',
++	kMsgVolume = 'volu',
++	kMsgClick = 'clck',
++	kMsgTick = 'tick',
++	kMsgPulse = 'puls',
++
++	kMsgAnswer = 'answ',		// a line of the helper
++	kMsgHelperGone = 'gone',
++
++	kMsgOpen = 'open',			// to the playback looper
++	kMsgClose = 'clos',
++	kMsgStarted = 'strt',		// from it
++	kMsgFailed = 'fail',
++	kMsgEnded = 'ende',
++	kMsgClosed = 'clsd'
++};
++
++
++static BString
++time_text(int64 seconds)
++{
++	BString text;
++	if (seconds >= 3600) {
++		text.SetToFormat("%d:%02d:%02d", (int)(seconds / 3600),
++			(int)(seconds / 60 % 60), (int)(seconds % 60));
++	} else {
++		text.SetToFormat("%d:%02d", (int)(seconds / 60), (int)(seconds % 60));
++	}
++	return text;
++}
++
++
++static BString
++views_text(int64 views)
++{
++	BString text;
++	if (views >= 100000000)
++		text.SetToFormat("%.1f億回", views / 1e8);
++	else if (views >= 10000)
++		text.SetToFormat("%lld万回", (long long)(views / 10000));
++	else if (views > 0)
++		text.SetToFormat("%lld回", (long long)views);
++	return text;
++}
++
++
++//	#pragma mark - Helper
++
++
++/*!	The Python program, and the thread that reads its answers. */
++class Helper {
++public:
++	Helper() : fPid(-1), fInput(-1) {}
++
++	~Helper()
++	{
++		if (fInput >= 0)
++			close(fInput);
++		if (fPid > 0)
++			kill(fPid, SIGTERM);
++		if (fThread.joinable())
++			fThread.join();
++	}
++
++	bool Start(const BMessenger& target)
++	{
++		BPath script;
++		BPath cache;
++		if (!_FindScript(script)
++			|| find_directory(B_USER_CACHE_DIRECTORY, &cache, true) != B_OK)
++			return false;
++		cache.Append("TubeView");
++		mkdir(cache.Path(), 0755);
++
++		int in[2];
++		int out[2];
++		if (pipe(in) != 0)
++			return false;
++		if (pipe(out) != 0) {
++			close(in[0]);
++			close(in[1]);
++			return false;
++		}
++		fPid = fork();
++		if (fPid == 0) {
++			dup2(in[0], 0);
++			dup2(out[1], 1);
++			for (int fd = 3; fd < 256; fd++)
++				close(fd);
++			execl("/bin/python3", "python3", "-u", script.Path(), cache.Path(),
++				(char*)NULL);
++			_exit(127);
++		}
++		close(in[0]);
++		close(out[1]);
++		if (fPid < 0) {
++			close(in[1]);
++			close(out[0]);
++			return false;
++		}
++		fInput = in[1];
++		int output = out[0];
++		fThread = std::thread([=] { _Read(output, target); });
++		return true;
++	}
++
++	void Send(const BString& line)
++	{
++		BString text(line);
++		text << "\n";
++		if (write(fInput, text.String(), text.Length()) < 0)
++			fprintf(stderr, "helper: %s\n", strerror(errno));
++	}
++
++private:
++	static bool _FindScript(BPath& path)
++	{
++		app_info info;
++		if (be_app->GetAppInfo(&info) == B_OK) {
++			BPath app(&info.ref);
++			if (app.GetParent(&path) == B_OK
++				&& path.Append("tubeview_helper.py") == B_OK
++				&& access(path.Path(), R_OK) == 0)
++				return true;
++		}
++		return find_directory(B_SYSTEM_DATA_DIRECTORY, &path) == B_OK
++			&& path.Append("TubeView/tubeview_helper.py") == B_OK
++			&& access(path.Path(), R_OK) == 0;
++	}
++
++	static void _Read(int fd, BMessenger target)
++	{
++		FILE* file = fdopen(fd, "r");
++		char* line = NULL;
++		size_t size = 0;
++		ssize_t length;
++		while ((length = getline(&line, &size, file)) > 0) {
++			if (line[length - 1] == '\n')
++				line[--length] = '\0';
++			BMessage message(kMsgAnswer);
++			const char* field = line;
++			while (true) {
++				const char* end = strchr(field, '\t');
++				if (end == NULL)
++					break;
++				message.AddString("field", BString(field, end - field));
++				field = end + 1;
++			}
++			message.AddString("field", field);
++
++			if (line[0] == 'T') {
++				// Read and shrink the picture here, not in the window.
++				BBitmap* bitmap = _Picture(message.GetString("field", 2, ""));
++				if (bitmap == NULL)
++					continue;
++				message.AddPointer("bitmap", bitmap);
++				if (target.SendMessage(&message) != B_OK)
++					delete bitmap;
++				continue;
++			}
++			target.SendMessage(&message);
++		}
++		free(line);
++		fclose(file);
++		target.SendMessage(kMsgHelperGone);
++	}
++
++	static BBitmap* _Picture(const char* path)
++	{
++		std::unique_ptr<BBitmap> full(BTranslationUtils::GetBitmapFile(path));
++		if (full == NULL || full->InitCheck() != B_OK)
++			return NULL;
++		BRect bounds(0, 0, kPictureWidth - 1, kPictureHeight - 1);
++		BBitmap* small = new BBitmap(bounds, B_BITMAP_ACCEPTS_VIEWS, B_RGB32);
++		BView* view = new BView(bounds, NULL, B_FOLLOW_NONE, 0);
++		small->AddChild(view);
++		if (small->InitCheck() != B_OK || !small->Lock()) {
++			delete small;
++			return NULL;
++		}
++		view->DrawBitmap(full.get(), full->Bounds(), bounds,
++			B_FILTER_BITMAP_BILINEAR);
++		view->Sync();
++		small->Unlock();
++		return small;
++	}
++
++	pid_t		fPid;
++	int			fInput;
++	std::thread	fThread;
++};
++
++
++//	#pragma mark - Playback
++
++
++/*!	Opens and closes films, which may take a while. While it does, the window
++	has to run: the display thread needs its lock to finish.
++*/
++class PlaybackLooper : public BLooper {
++public:
++	PlaybackLooper(BWindow* window, BView* view)
++		:
++		BLooper("playback"), fWindow(window), fView(view), fTarget(window),
++		fVolume(1), fWanted(0)
++	{
++	}
++
++	/*!	Any thread: what is being opened or played is no longer wanted. */
++	int32 Cancel()
++	{
++		int32 wanted = ++fWanted;
++		sQuit = true;
++		return wanted;
++	}
++
++	/*!	The rest is for the window. The film may be closed at any time, hence
++		the lock; it is only held for moments.
++	*/
++	void Draw()
++	{
++		Locker locker(fMutex);
++		if (fDisplay != NULL)
++			fDisplay->Draw();
++	}
++
++	void Refit()
++	{
++		Locker locker(fMutex);
++		if (fDisplay != NULL)
++			fDisplay->Refit();
++	}
++
++	void SetPaused(bool paused)
++	{
++		Locker locker(fMutex);
++		if (fDisplay == NULL)
++			return;
++		fPaused = paused;
++		sClock.SetPaused(paused);
++		fDisplay->SetPaused(paused);
++		if (fSound != NULL)
++			fSound->SetPaused(paused);
++	}
++
++	void SetVolume(float volume)
++	{
++		Locker locker(fMutex);
++		fVolume = volume;
++		if (fSound != NULL)
++			fSound->SetVolume(volume);
++	}
++
++	/*!	In the film, from its beginning. */
++	bool GetTimes(bigtime_t& position, bigtime_t& duration)
++	{
++		Locker locker(fMutex);
++		if (fDisplay == NULL)
++			return false;
++		if (fSound != NULL)
++			fSound->UpdateLatency();
++		bigtime_t now = sClock.Get();
++		position = now != kNoTime ? now - fStart : fSoughtTo;
++		duration = fDuration;
++		return true;
++	}
++
++	void SeekTo(bigtime_t to)
++	{
++		Locker locker(fMutex);
++		if (fDisplay == NULL)
++			return;
++		if (fDuration > 0)
++			to = std::min(to, fDuration - 1000000);
++		to = std::max(to, (bigtime_t)0);
++		fSoughtTo = to;
++		to += fStart;
++		fVideo->SkipTo(to);
++		if (fSound != NULL)
++			fSound->SkipTo(to);
++		fDisplay->SetEnded(false);
++		sSerial++;
++		sClock.Invalidate();
++		fVideoQueue->Flush();
++		fAudioQueue->Flush();
++		for (std::unique_ptr<Input>& input : fInputs)
++			input->Seek(to);
++	}
++
++	virtual void MessageReceived(BMessage* message)
++	{
++		switch (message->what) {
++			case kMsgOpen:
++			{
++				_Close();
++				int32 wanted = message->GetInt32("wanted", 0);
++				reset_engine();
++				if (wanted != fWanted) {
++					// changed in between: another message follows
++					sQuit = true;
++					break;
++				}
++				const char* error = _Open(message);
++				if (error != NULL) {
++					_Close();
++					BMessage failed(kMsgFailed);
++					failed.AddInt32("wanted", wanted);
++					failed.AddString("error", error);
++					fTarget.SendMessage(&failed);
++				}
++				break;
++			}
++			case kMsgClose:
++				_Close();
++				fTarget.SendMessage(kMsgClosed);
++				break;
++			default:
++				BLooper::MessageReceived(message);
++		}
++	}
++
++private:
++	const char* _Open(const BMessage* message)
++	{
++		AVStream* videoStream = NULL;
++		AVStream* audioStream = NULL;
++		const char* url;
++		for (int32 i = 0; message->FindString("url", i, &url) == B_OK; i++) {
++			if (url[0] == '\0')
++				continue;
++			std::unique_ptr<Input> input(new Input);
++			if (!input->Open(url))
++				return "動画を開けませんでした";
++			if (videoStream == NULL)
++				videoStream = input->Find(AVMEDIA_TYPE_VIDEO);
++			if (audioStream == NULL)
++				audioStream = input->Find(AVMEDIA_TYPE_AUDIO);
++			fInputs.push_back(std::move(input));
++		}
++		if (videoStream == NULL)
++			return "映像がありません";
++
++		fVideoQueue.reset(new PacketQueue(12 * 1024 * 1024));
++		fAudioQueue.reset(new PacketQueue(1024 * 1024));
++		AVRational aspect = av_guess_sample_aspect_ratio(NULL, videoStream,
++			NULL);
++		std::unique_ptr<Display> display(new Display(fWindow, fView,
++			aspect.num > 0 && aspect.den > 0 ? av_q2d(aspect) : 1));
++		std::unique_ptr<Video> video(new Video(videoStream, *fVideoQueue,
++			*display));
++		if (!video->Init(true)) {
++			video.reset();
++			return "この映像は再生できません";
++		}
++
++		display->Run(video->IsHardware());
++		video->Run();
++		std::unique_ptr<Sound> sound;
++		if (audioStream != NULL) {
++			sound.reset(new Sound(audioStream, *fAudioQueue));
++			sound->SetVolume(fVolume);
++			display->SetHasSound(true);
++			if (!sound->Start()) {
++				sound.reset();
++				display->SetHasSound(false);
++				PacketQueue* queue = fAudioQueue.get();
++				fDrainThread = std::thread([=] {
++					Packet packet;
++					while (!sQuit) {
++						if (queue->Get(packet, true))
++							av_packet_free(&packet.packet);
++					}
++				});
++			}
++		}
++		for (std::unique_ptr<Input>& input : fInputs)
++			input->Run(fVideoQueue.get(), fAudioQueue.get());
++
++		BMessage started(kMsgStarted);
++		started.AddInt32("wanted", message->GetInt32("wanted", 0));
++		started.AddBool("hardware", video->IsHardware());
++		started.AddInt32("height", videoStream->codecpar->height);
++		{
++			Locker locker(fMutex);
++			fStart = fInputs[0]->StartTime();
++			fDuration = std::max(fInputs[0]->Duration(), (bigtime_t)0);
++			fSoughtTo = 0;
++			fPaused = false;
++			fDisplay = std::move(display);
++			fVideo = std::move(video);
++			fSound = std::move(sound);
++		}
++		bigtime_t resume = message->GetInt64("resume", 0);
++		if (resume > 0)
++			SeekTo(resume);
++		fTarget.SendMessage(&started);
++		return NULL;
++	}
++
++	void _Close()
++	{
++		sQuit = true;
++		std::unique_ptr<Display> display;
++		std::unique_ptr<Video> video;
++		std::unique_ptr<Sound> sound;
++		{
++			Locker locker(fMutex);
++			display = std::move(fDisplay);
++			video = std::move(fVideo);
++			sound = std::move(fSound);
++		}
++		if (fDrainThread.joinable())
++			fDrainThread.join();
++		sound.reset();
++		if (video != NULL)
++			video->Join();
++		if (display != NULL)
++			display->Join();
++		video.reset();
++		fInputs.clear();
++		display.reset();
++		fVideoQueue.reset();
++		fAudioQueue.reset();
++	}
++
++	BWindow*				fWindow;
++	BView*					fView;
++	BMessenger				fTarget;
++	std::mutex				fMutex;
++	std::vector<std::unique_ptr<Input> > fInputs;
++	std::unique_ptr<PacketQueue> fVideoQueue;
++	std::unique_ptr<PacketQueue> fAudioQueue;
++	std::unique_ptr<Display> fDisplay;
++	std::unique_ptr<Video>	fVideo;
++	std::unique_ptr<Sound>	fSound;
++	std::thread				fDrainThread;
++	bigtime_t				fStart = 0;
++	bigtime_t				fDuration = 0;
++	bigtime_t				fSoughtTo = 0;
++	bool					fPaused = false;
++	float					fVolume;
++	std::atomic<int32>		fWanted;
++};
++
++
++//	#pragma mark - Views
++
++
++class ResultItem : public BListItem {
++public:
++	ResultItem(const char* id, const char* title, const char* channel,
++		int64 duration, int64 views)
++		:
++		fID(id), fTitle(title), fDuration(duration > 0 ? time_text(duration)
++			: BString()), fDetails(channel)
++	{
++		BString viewed = views_text(views);
++		if (viewed.Length() > 0)
++			fDetails << " ・ " << viewed;
++	}
++
++	const BString& ID() const { return fID; }
++	const BString& Title() const { return fTitle; }
++	void SetPicture(BBitmap* bitmap) { fPicture.reset(bitmap); }
++	bool HasPicture() const { return fPicture != NULL; }
++
++	virtual void Update(BView* owner, const BFont* font)
++	{
++		BListItem::Update(owner, font);
++		SetHeight(kPictureHeight + 8);
++	}
++
++	virtual void DrawItem(BView* owner, BRect frame, bool complete)
++	{
++		rgb_color background = ui_color(IsSelected()
++			? B_LIST_SELECTED_BACKGROUND_COLOR : B_LIST_BACKGROUND_COLOR);
++		rgb_color text = ui_color(IsSelected()
++			? B_LIST_SELECTED_ITEM_TEXT_COLOR : B_LIST_ITEM_TEXT_COLOR);
++		owner->SetLowColor(background);
++		owner->FillRect(frame, B_SOLID_LOW);
++
++		BRect picture(0, 0, kPictureWidth - 1, kPictureHeight - 1);
++		picture.OffsetTo(frame.left + 4, frame.top + 4);
++		if (fPicture != NULL)
++			owner->DrawBitmap(fPicture.get(), picture);
++		else {
++			owner->SetHighColor(tint_color(background, B_DARKEN_1_TINT));
++			owner->FillRect(picture);
++		}
++
++		font_height height;
++		owner->GetFontHeight(&height);
++		float line = ceilf(height.ascent + height.descent + height.leading) + 1;
++		if (fDuration.Length() > 0) {
++			float width = owner->StringWidth(fDuration.String());
++			BRect box(picture.right - width - 6, picture.bottom - line + 1,
++				picture.right, picture.bottom);
++			owner->SetHighColor(0, 0, 0);
++			owner->FillRect(box);
++			owner->SetHighColor(255, 255, 255);
++			owner->SetLowColor(0, 0, 0);
++			owner->DrawString(fDuration.String(),
++				BPoint(box.left + 3, box.bottom - height.descent));
++			owner->SetLowColor(background);
++		}
++
++		float left = picture.right + 8;
++		float width = frame.right - left - 4;
++		float y = picture.top + height.ascent;
++		owner->SetHighColor(text);
++		BString rest(fTitle);
++		for (int i = 0; i < 2 && rest.Length() > 0; i++) {
++			BString part(rest);
++			if (i == 0)
++				_Break(owner, part, width);
++			rest.Remove(0, part.Length());
++			owner->TruncateString(&part, B_TRUNCATE_END, width);
++			owner->DrawString(part.String(), BPoint(left, y));
++			y += line;
++		}
++		owner->SetHighColor(mix_color(text, background, 90));
++		BString details(fDetails);
++		owner->TruncateString(&details, B_TRUNCATE_END, width);
++		owner->DrawString(details.String(),
++			BPoint(left, picture.bottom - height.descent));
++		owner->SetHighColor(text);
++	}
++
++private:
++	/*!	Leaves as many characters as fit. Japanese may break anywhere, a word
++		of Latin letters should not.
++	*/
++	static void _Break(BView* view, BString& text, float width)
++	{
++		if (view->StringWidth(text.String()) <= width)
++			return;
++		int32 low = 0;
++		int32 high = text.CountChars();
++		while (low + 1 < high) {
++			int32 middle = (low + high) / 2;
++			BString part;
++			text.CopyCharsInto(part, 0, middle);
++			if (view->StringWidth(part.String()) <= width)
++				low = middle;
++			else
++				high = middle;
++		}
++		BString part;
++		text.CopyCharsInto(part, 0, std::max(low, (int32)1));
++		int32 space = part.FindLast(' ');
++		if (space > part.Length() / 2)
++			part.Truncate(space + 1);
++		text = part;
++	}
++
++	BString		fID;
++	BString		fTitle;
++	BString		fDuration;
++	BString		fDetails;
++	std::unique_ptr<BBitmap> fPicture;
++};
++
++
++class VideoView : public BView {
++public:
++	VideoView()
++		:
++		BView("video", B_WILL_DRAW | B_FRAME_EVENTS | B_PULSE_NEEDED
++			| B_FULL_UPDATE_ON_RESIZE),
++		fPlayback(NULL)
++	{
++		SetViewColor(0, 0, 0);
++		SetExplicitMinSize(BSize(320, 180));
++		SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
++	}
++
++	void SetPlayback(PlaybackLooper* playback) { fPlayback = playback; }
++
++	void SetText(const char* text)
++	{
++		if (fText == text)
++			return;
++		fText = text;
++		Invalidate();
++	}
++
++	virtual void Draw(BRect updateRect)
++	{
++		if (fText.Length() > 0) {
++			BString text(fText);
++			TruncateString(&text, B_TRUNCATE_END, Bounds().Width() - 20);
++			SetHighColor(200, 200, 200);
++			SetLowColor(0, 0, 0);
++			DrawString(text.String(), BPoint(
++				(Bounds().Width() - StringWidth(text.String())) / 2,
++				Bounds().Height() / 2));
++		} else if (fPlayback != NULL)
++			fPlayback->Draw();
++	}
++
++	/*!	The window itself does not get any. */
++	virtual void Pulse() { Window()->PostMessage(kMsgPulse); }
++
++	virtual void FrameResized(float width, float height)
++	{
++		if (fPlayback != NULL)
++			fPlayback->Refit();
++	}
++
++	virtual void MouseDown(BPoint where)
++	{
++		MakeFocus();
++		BMessage message(kMsgClick);
++		message.AddInt32("clicks",
++			Window()->CurrentMessage()->GetInt32("clicks", 1));
++		Window()->PostMessage(&message);
++	}
++
++private:
++	PlaybackLooper*	fPlayback;
++	BString			fText;
++};
++
++
++/*!	Plays what is clicked. With the keyboard, Return does. */
++class ResultList : public BListView {
++public:
++	ResultList() : BListView("results") {}
++
++	virtual void MouseDown(BPoint where)
++	{
++		BListView::MouseDown(where);
++		if (IndexOf(where) >= 0)
++			Invoke();
++	}
++};
++
++
++/*!	Tells where it was let go, and does not jump while it is held. */
++class PositionSlider : public BSlider {
++public:
++	PositionSlider()
++		:
++		BSlider("position", NULL, new BMessage(kMsgSeek), 0, 1000,
++			B_HORIZONTAL, B_TRIANGLE_THUMB)
++	{
++		SetExplicitMinSize(BSize(120, B_SIZE_UNSET));
++		SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
++	}
++
++	bool IsHeld() const { return IsTracking(); }
++};
++
++
++//	#pragma mark - Window
++
++
++class TubeWindow : public BWindow {
++public:
++	TubeWindow(BRect frame)
++		:
++		BWindow(frame, "TubeView", B_TITLED_WINDOW, B_ASYNCHRONOUS_CONTROLS),
++		fHeight(1080), fRequest(0), fSearching(0), fWanted(0), fFull(false),
++		fPlaying(false), fPaused(false), fClosing(false), fPauseAt(0)
++	{
++		_LoadSettings();
++
++		fSearch = new BTextControl("search", NULL, "", new BMessage(kMsgSearch));
++		fSearch->SetToolTip("探す言葉、または YouTube のアドレス");
++		BButton* searchButton = new BButton("検索", new BMessage(kMsgSearch));
++		fResults = new ResultList;
++		fResults->SetInvocationMessage(new BMessage(kMsgChosen));
++		BScrollView* scroll = new BScrollView("scroll", fResults, 0, false,
++			true);
++		fStatus = new BStringView("status", "");
++		fStatus->SetTruncation(B_TRUNCATE_END);
++		fStatus->SetExplicitMinSize(BSize(100, B_SIZE_UNSET));
++		fStatus->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
++
++		fSide = new BView("side", 0);
++		BLayoutBuilder::Group<>(fSide, B_VERTICAL, B_USE_SMALL_SPACING)
++			.SetInsets(B_USE_SMALL_SPACING)
++			.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING)
++				.Add(fSearch)
++				.Add(searchButton)
++			.End()
++			.Add(scroll)
++			.Add(fStatus);
++		fSide->SetExplicitSize(BSize(400, B_SIZE_UNSET));
++
++		fVideo = new VideoView;
++
++		fPauseButton = _Button("一時停止", kMsgPause);
++		BButton* back = _Button("−10秒", kMsgSkip);
++		back->Message()->AddInt64("by", -10000000);
++		BButton* forward = _Button("＋10秒", kMsgSkip);
++		forward->Message()->AddInt64("by", 10000000);
++		BButton* stop = _Button("停止", kMsgStop);
++		BButton* full = _Button("全画面", kMsgFullScreen);
++		fPosition = new PositionSlider;
++		fPosition->SetEnabled(false);
++		fTime = new BStringView("time", "0:00 / 0:00");
++		fTime->SetExplicitMinSize(BSize(
++			fTime->StringWidth("0:00:00 / 0:00:00") + 4, B_SIZE_UNSET));
++		fVolumeSlider = new BSlider("volume", NULL, NULL, 0, 100, B_HORIZONTAL,
++			B_TRIANGLE_THUMB);
++		fVolumeSlider->SetModificationMessage(new BMessage(kMsgVolume));
++		fVolumeSlider->SetToolTip("音量");
++		fVolumeSlider->SetValue(fVolume);
++		fVolumeSlider->SetExplicitSize(BSize(90, B_SIZE_UNSET));
++
++		BPopUpMenu* menu = new BPopUpMenu("quality");
++		static const int32 kHeights[] = { 1080, 720, 480, 360 };
++		for (int32 height : kHeights) {
++			BMessage* message = new BMessage(kMsgQuality);
++			message->AddInt32("height", height);
++			BMenuItem* item = new BMenuItem(BString().SetToFormat("%dp",
++				(int)height), message);
++			item->SetMarked(height == fHeight);
++			menu->AddItem(item);
++		}
++		BMenuField* quality = new BMenuField("quality", "画質", menu);
++
++		fBar = new BView("bar", 0);
++		BLayoutBuilder::Group<>(fBar, B_HORIZONTAL, B_USE_SMALL_SPACING)
++			.SetInsets(B_USE_SMALL_SPACING, 2)
++			.Add(fPauseButton)
++			.Add(back)
++			.Add(forward)
++			.Add(stop)
++			.Add(fPosition, 10)
++			.Add(fTime)
++			.Add(fVolumeSlider)
++			.Add(quality)
++			.Add(full);
++
++		BLayoutBuilder::Group<>(this, B_HORIZONTAL, 0)
++			.Add(fSide, 0)
++			.AddGroup(B_VERTICAL, 0, 1)
++				.Add(fVideo, 1)
++				.Add(fBar, 0)
++			.End();
++
++		fPlayback = new PlaybackLooper(this, fVideo);
++		fPlayback->SetVolume(_Volume());
++		fVideo->SetPlayback(fPlayback);
++		fPlayback->Run();
++		sTarget = BMessenger(this);
++		sEndMessage = kMsgEnded;
++
++		fSearch->MakeFocus();
++		AddShortcut('F', B_COMMAND_KEY, new BMessage(kMsgFullScreen));
++		_StartHelper();
++	}
++
++	virtual bool QuitRequested()
++	{
++		// The playback needs this window until all its threads are gone.
++		if (!fClosing) {
++			fClosing = true;
++			if (fFull)
++				_SetFullScreen(false);
++			_SaveSettings();
++			fPlayback->Cancel();
++			fPlayback->PostMessage(kMsgClose);
++			Hide();
++		}
++		return false;
++	}
++
++	virtual void DispatchMessage(BMessage* message, BHandler* handler)
++	{
++		if (message->what == B_KEY_DOWN && !fSearch->TextView()->IsFocus()
++			&& (modifiers() & (B_COMMAND_KEY | B_CONTROL_KEY)) == 0
++			&& _Key(message->GetInt8("byte", 0), CurrentFocus()))
++			return;
++		BWindow::DispatchMessage(message, handler);
++	}
++
++	virtual void MessageReceived(BMessage* message)
++	{
++		switch (message->what) {
++			case kMsgSearch:
++				_Search();
++				break;
++			case kMsgChosen:
++			{
++				int32 index = message->GetInt32("index", -1);
++				ResultItem* item
++					= dynamic_cast<ResultItem*>(fResults->ItemAt(index));
++				// a double click comes after the selection it made
++				if (item != NULL && (item->ID() != fAddress || !_IsBusy()))
++					_Play(item->ID(), item->Title(), 0);
++				break;
++			}
++			case kMsgQuality:
++			{
++				fHeight = message->GetInt32("height", 1080);
++				bigtime_t position, duration;
++				if (fPlaying && fPlayback->GetTimes(position, duration))
++					_Play(fAddress, fTitle, position);
++				break;
++			}
++
++			case kMsgPause:
++				_SetPaused(!fPaused);
++				break;
++			case kMsgSkip:
++				_Skip(message->GetInt64("by", 0));
++				break;
++			case kMsgSeek:
++			{
++				bigtime_t position, duration;
++				if (fPlaying && fPlayback->GetTimes(position, duration))
++					_SeekTo(duration / 1000 * fPosition->Value());
++				break;
++			}
++			case kMsgVolume:
++				fVolume = fVolumeSlider->Value();
++				fPlayback->SetVolume(_Volume());
++				break;
++			case kMsgStop:
++				_Stop();
++				break;
++			case kMsgFullScreen:
++				_SetFullScreen(!fFull);
++				break;
++			case kMsgClick:
++				// One click pauses, but not the first of two.
++				if (message->GetInt32("clicks", 1) >= 2) {
++					fPauseAt = 0;
++					_SetFullScreen(!fFull);
++				} else if (fPlaying) {
++					fPauseAt = system_time();
++					bigtime_t speed = 500000;
++					get_click_speed(&speed);
++					BMessage tick(kMsgTick);
++					tick.AddInt64("click", fPauseAt);
++					BMessageRunner::StartSending(BMessenger(this), &tick,
++						speed + 20000, 1);
++				}
++				break;
++			case kMsgTick:
++				if (fPauseAt != 0 && message->GetInt64("click", 0) == fPauseAt)
++					_SetPaused(!fPaused);
++				break;
++
++			case kMsgAnswer:
++				_Answer(message);
++				break;
++			case kMsgHelperGone:
++				fHelper.reset();
++				if (!fClosing) {
++					_SetStatus("YouTube の補助プログラムが終了しました。"
++						"次の操作で再開します");
++				}
++				break;
++
++			case kMsgStarted:
++				if (message->GetInt32("wanted", 0) != fWanted)
++					break;
++				fPlaying = true;
++				fPosition->SetEnabled(true);
++				_ShowPaused(false);
++				fVideo->SetText("");
++				_SetStatus(BString().SetToFormat("%dp で再生中%s",
++					(int)message->GetInt32("height", 0),
++					message->GetBool("hardware", false)
++						? "" : " (CPU でデコード)"));
++				break;
++			case kMsgFailed:
++				if (message->GetInt32("wanted", 0) == fWanted)
++					_Ended(message->GetString("error", ""));
++				break;
++			case kMsgEnded:
++				// Late ones of the last film come before the next has started.
++				if (!fPlaying)
++					break;
++				_Stop(sFailed ? "再生できなくなりました" : "");
++				break;
++			case kMsgClosed:
++				if (!fClosing)
++					break;
++				fPlayback->PostMessage(B_QUIT_REQUESTED);
++				fVideo->SetPlayback(NULL);
++				fHelper.reset();
++				be_app->PostMessage(B_QUIT_REQUESTED);
++				Quit();
++				break;
++
++			case kMsgPulse:
++				_Pulse();
++				break;
++			default:
++				BWindow::MessageReceived(message);
++		}
++	}
++
++private:
++	static BButton* _Button(const char* label, uint32 what)
++	{
++		BButton* button = new BButton(label, new BMessage(what));
++		button->SetExplicitMinSize(BSize(button->StringWidth(label) + 16,
++			B_SIZE_UNSET));
++		return button;
++	}
++
++	float _Volume() const
++	{
++		// what sounds half as loud is a quarter
++		return fVolume * fVolume / 10000.0f;
++	}
++
++	bool _IsBusy() const { return fPlaying || fRequest != 0; }
++
++	void _SetStatus(const char* text) { fStatus->SetText(text); }
++
++	bool _StartHelper()
++	{
++		if (fHelper != NULL)
++			return true;
++		fHelper.reset(new Helper);
++		if (fHelper->Start(BMessenger(this)))
++			return true;
++		fHelper.reset();
++		_SetStatus("YouTube の補助プログラムを起動できません");
++		return false;
++	}
++
++	bool _Key(int8 key, BView* focus)
++	{
++		switch (key) {
++			case B_ESCAPE:
++				if (!fFull)
++					return false;
++				_SetFullScreen(false);
++				return true;
++			case ' ':
++				if (dynamic_cast<BButton*>(focus) != NULL)
++					return false;
++				_SetPaused(!fPaused);
++				return true;
++			case 'f':
++			case 'F':
++				_SetFullScreen(!fFull);
++				return true;
++			case B_LEFT_ARROW:
++			case B_RIGHT_ARROW:
++				if (dynamic_cast<BSlider*>(focus) != NULL)
++					return false;
++				_Skip(key == B_LEFT_ARROW ? -10000000 : 10000000);
++				return true;
++			case B_UP_ARROW:
++			case B_DOWN_ARROW:
++				if (focus != fVideo)
++					return false;
++				fVolumeSlider->SetValue(fVolumeSlider->Value()
++					+ (key == B_UP_ARROW ? 5 : -5));
++				fVolume = fVolumeSlider->Value();
++				fPlayback->SetVolume(_Volume());
++				return true;
++		}
++		return false;
++	}
++
++	void _Search()
++	{
++		BString text(fSearch->Text());
++		text.ReplaceSet("\t\r\n", " ");
++		text.Trim();
++		if (text.Length() == 0)
++			return;
++		if (text.StartsWith("http://") || text.StartsWith("https://")) {
++			_Play(text, "", 0);
++			return;
++		}
++		if (!_StartHelper())
++			return;
++		fSearching = ++fLastRequest;
++		fHelper->Send(BString("search\t") << fSearching << "\t" << text);
++		_SetStatus("検索しています…");
++	}
++
++	void _Play(const BString& address, const BString& title, bigtime_t resume)
++	{
++		if (!_StartHelper())
++			return;
++		// copies: they may be this window's own
++		BString newAddress(address);
++		BString newTitle(title);
++		_Stop();
++		fAddress = newAddress;
++		fTitle = newTitle;
++		fResume = resume;
++		fRequest = ++fLastRequest;
++		fHelper->Send(BString("play\t") << fRequest << "\t" << fAddress << "\t"
++			<< fHeight);
++		_SetTitle();
++		fVideo->SetText("動画を準備しています…");
++		_SetStatus("動画を準備しています…");
++	}
++
++	void _Stop(const char* text = "")
++	{
++		fWanted = fPlayback->Cancel();
++		fPlayback->PostMessage(kMsgClose);
++		_Ended(text);
++	}
++
++	/*!	Nothing plays any more. */
++	void _Ended(const char* text)
++	{
++		fRequest = 0;
++		fPlaying = false;
++		fPauseAt = 0;
++		_ShowPaused(false);
++		fPosition->SetValue(0);
++		fPosition->SetEnabled(false);
++		fTime->SetText("0:00 / 0:00");
++		fVideo->SetText(text);
++		_SetStatus(text);
++		if (fFull && text[0] != '\0')
++			_SetFullScreen(false);
++	}
++
++	void _SetTitle()
++	{
++		SetTitle(fTitle.Length() > 0
++			? (BString(fTitle) << " - TubeView").String() : "TubeView");
++	}
++
++	void _ShowPaused(bool paused)
++	{
++		fPaused = paused;
++		fPauseButton->SetLabel(paused ? "再生" : "一時停止");
++	}
++
++	void _SetPaused(bool paused)
++	{
++		if (!fPlaying)
++			return;
++		fPauseAt = 0;
++		fPlayback->SetPaused(paused);
++		_ShowPaused(paused);
++	}
++
++	void _SeekTo(bigtime_t to)
++	{
++		if (!fPlaying)
++			return;
++		if (fPaused)
++			_SetPaused(false);
++		fPlayback->SeekTo(to);
++	}
++
++	void _Skip(bigtime_t by)
++	{
++		bigtime_t position, duration;
++		if (fPlaying && fPlayback->GetTimes(position, duration))
++			_SeekTo(position + by);
++	}
++
++	void _SetFullScreen(bool full)
++	{
++		if (full == fFull)
++			return;
++		fFull = full;
++		if (full) {
++			fFrame = Frame();
++			fSide->Hide();
++			fBar->Hide();
++			SetLook(B_NO_BORDER_WINDOW_LOOK);
++			BRect screen = BScreen(this).Frame();
++			MoveTo(screen.LeftTop());
++			ResizeTo(screen.Width(), screen.Height());
++			Activate();
++			fVideo->MakeFocus();
++			be_app->HideCursor();
++		} else {
++			be_app->ShowCursor();
++			SetLook(B_TITLED_WINDOW_LOOK);
++			fSide->Show();
++			fBar->Show();
++			ResizeTo(fFrame.Width(), fFrame.Height());
++			MoveTo(fFrame.LeftTop());
++		}
++	}
++
++	void _Pulse()
++	{
++		bigtime_t position, duration;
++		if (!fPlaying || !fPlayback->GetTimes(position, duration))
++			return;
++		if (!fPaused && system_time() - fLastAwake > 50000000) {
++			// The screen saver starts when nothing was moved for a while.
++			BPoint where;
++			uint32 buttons;
++			fLastAwake = system_time();
++			if (IsActive() && get_mouse(&where, &buttons) == B_OK
++				&& buttons == 0)
++				set_mouse_position((int32)where.x, (int32)where.y);
++		}
++		if (fFull)
++			return;
++		fTime->SetText(time_text(std::max(position, (bigtime_t)0) / 1000000)
++			<< " / " << time_text(duration / 1000000));
++		if (duration > 0 && !fPosition->IsHeld())
++			fPosition->SetValue(position * 1000 / duration);
++	}
++
++	void _Answer(const BMessage* message)
++	{
++		const char* kind = message->GetString("field", 0, "");
++		const char* first = message->GetString("field", 1, "");
++		int32 request = atoi(first);
++		switch (kind[0]) {
++			case 'S':
++				if (first[0] != '\0' || !_IsBusy())
++					_SetStatus(first);
++				break;
++			case 'R':
++				if (request != fSearching)
++					break;
++				if (fShown != request) {
++					fShown = request;
++					_ClearResults();
++				}
++				fResults->AddItem(new ResultItem(
++					message->GetString("field", 2, ""),
++					message->GetString("field", 3, ""),
++					message->GetString("field", 4, ""),
++					atoll(message->GetString("field", 5, "0")),
++					atoll(message->GetString("field", 6, "0"))));
++				break;
++			case 'D':
++				if (request != fSearching)
++					break;
++				if (fShown != request) {
++					_ClearResults();
++					_SetStatus("見つかりませんでした");
++				} else if (!fPlaying && fRequest == 0) {
++					_SetStatus(BString().SetToFormat("%d 件",
++						(int)fResults->CountItems()));
++				}
++				break;
++			case 'T':
++			{
++				BBitmap* bitmap = NULL;
++				message->FindPointer("bitmap", (void**)&bitmap);
++				for (int32 i = 0; i < fResults->CountItems(); i++) {
++					ResultItem* item
++						= static_cast<ResultItem*>(fResults->ItemAt(i));
++					if (item->ID() == first && !item->HasPicture()) {
++						item->SetPicture(bitmap);
++						bitmap = NULL;
++						fResults->InvalidateItem(i);
++						break;
++					}
++				}
++				delete bitmap;
++				break;
++			}
++			case 'P':
++			{
++				if (request != fRequest)
++					break;
++				fRequest = 0;
++				fTitle = message->GetString("field", 2, "");
++				_SetTitle();
++				_SetStatus("動画を開いています…");
++				fWanted = fPlayback->Cancel();
++				BMessage open(kMsgOpen);
++				open.AddInt32("wanted", fWanted);
++				open.AddInt64("resume", fResume);
++				open.AddString("url", message->GetString("field", 5, ""));
++				open.AddString("url", message->GetString("field", 6, ""));
++				fPlayback->PostMessage(&open);
++				break;
++			}
++			case 'E':
++			{
++				BString text("エラー: ");
++				text << message->GetString("field", 2, "");
++				if (request == fRequest)
++					_Ended(text);
++				else if (request == fSearching)
++					_SetStatus(text);
++				break;
++			}
++		}
++	}
++
++	void _ClearResults()
++	{
++		BList items;
++		for (int32 i = 0; i < fResults->CountItems(); i++)
++			items.AddItem(fResults->ItemAt(i));
++		// deselecting must not look like a choice; index -1 does not
++		fResults->MakeEmpty();
++		for (int32 i = 0; i < items.CountItems(); i++)
++			delete (ResultItem*)items.ItemAt(i);
++	}
++
++	static status_t _SettingsPath(BPath& path)
++	{
++		status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
++		return status == B_OK ? path.Append("TubeView_settings") : status;
++	}
++
++	void _LoadSettings()
++	{
++		BPath path;
++		BMessage settings;
++		if (_SettingsPath(path) == B_OK) {
++			BFile file(path.Path(), B_READ_ONLY);
++			if (file.InitCheck() == B_OK)
++				settings.Unflatten(&file);
++		}
++		fHeight = settings.GetInt32("height", 1080);
++		fVolume = settings.GetInt32("volume", 100);
++		BRect frame;
++		if (settings.FindRect("frame", &frame) == B_OK
++			&& BScreen(this).Frame().Contains(frame)) {
++			MoveTo(frame.LeftTop());
++			ResizeTo(frame.Width(), frame.Height());
++		}
++	}
++
++	void _SaveSettings()
++	{
++		BPath path;
++		if (_SettingsPath(path) != B_OK)
++			return;
++		BMessage settings;
++		settings.AddInt32("height", fHeight);
++		settings.AddInt32("volume", fVolume);
++		settings.AddRect("frame", Frame());
++		BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
++		if (file.InitCheck() == B_OK)
++			settings.Flatten(&file);
++	}
++
++	std::unique_ptr<Helper>	fHelper;
++	PlaybackLooper*		fPlayback;
++	BTextControl*		fSearch;
++	BListView*			fResults;
++	BStringView*		fStatus;
++	BView*				fSide;
++	BView*				fBar;
++	VideoView*			fVideo;
++	BButton*			fPauseButton;
++	PositionSlider*		fPosition;
++	BStringView*		fTime;
++	BSlider*			fVolumeSlider;
++
++	int32				fHeight;		// the highest wanted
++	int32				fVolume = 100;	// percent
++	int32				fLastRequest = 0;
++	int32				fRequest;		// for the addresses, 0: none
++	int32				fSearching;
++	int32				fShown = 0;		// whose results are in the list
++	int32				fWanted;		// what the playback was last told
++	BString				fAddress;
++	BString				fTitle;
++	bigtime_t			fResume = 0;
++	bool				fFull;
++	BRect				fFrame;			// before it filled the screen
++	bool				fPlaying;
++	bool				fPaused;
++	bool				fClosing;
++	bigtime_t			fPauseAt;		// the click that may pause
++	bigtime_t			fLastAwake = 0;
++};
++
++
++class TubeView : public BApplication {
++public:
++	TubeView() : BApplication(kSignature) {}
++
++	virtual void ReadyToRun()
++	{
++		BRect screen = BScreen().Frame();
++		BRect frame(0, 0, std::min(screen.Width() - 20, 1240.0f),
++			std::min(screen.Height() - 60, 640.0f));
++		frame.OffsetTo(floorf((screen.Width() - frame.Width()) / 2),
++			floorf((screen.Height() - frame.Height()) / 2) + 10);
++		(new TubeWindow(frame))->Show();
++	}
++
++	/*!	The window asks for it once it is done. */
++	virtual bool QuitRequested()
++	{
++		if (CountWindows() == 0)
++			return true;
++		BWindow* window = WindowAt(0);
++		window->PostMessage(B_QUIT_REQUESTED);
++		return false;
++	}
++};
++
++
++int
++main()
++{
++	// a helper that is gone must not take us with it
++	signal(SIGPIPE, SIG_IGN);
++	av_log_set_level(AV_LOG_ERROR);
++	TubeView app;
++	app.Run();
++	return 0;
++}
+diff --git a/src/apps/tubeview/TubeView.rdef b/src/apps/tubeview/TubeView.rdef
+new file mode 100644
+index 0000000000..9eb83a38e6
+--- /dev/null
++++ b/src/apps/tubeview/TubeView.rdef
+@@ -0,0 +1,20 @@
++/*
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ */
++
++resource app_signature "application/x-vnd.RenkuOS-TubeView";
++
++resource app_name_catalog_entry "x-vnd.RenkuOS-TubeView:System name:TubeView";
++
++resource app_flags B_SINGLE_LAUNCH;
++
++resource app_version {
++	major  = 1,
++	middle = 0,
++	minor  = 0,
++	variety = B_APPV_FINAL,
++	internal = 0,
++	short_info = "TubeView",
++	long_info = "Finds and plays YouTube's videos."
++};
+diff --git a/src/apps/tubeview/tubeview_helper.py b/src/apps/tubeview/tubeview_helper.py
+new file mode 100644
+index 0000000000..d18223b83a
+--- /dev/null
++++ b/src/apps/tubeview/tubeview_helper.py
+@@ -0,0 +1,274 @@
++#!/bin/env python3
++# Copyright 2026, RenkuOS contributors.
++# SPDX-License-Identifier: MIT
++"""Talks to YouTube for TubeView, through yt-dlp.
++
++Starting Python and yt-dlp takes many seconds on an Atom, so this runs as long
++as the application does. Requests are lines on stdin, answers lines on stdout,
++their fields separated by tabs:
++
++  search <request> <text>           play <request> <address> <height>
++
++  R <request> <id> <title> <channel> <duration> <views>    one result
++  D <request>                       all results are sent
++  T <id> <file>                     a result's picture
++  P <request> <title> <duration> <height> <video> <sound>  addresses to play
++  S <text>                          what is going on, empty: nothing
++  E <request> <text>                it did not work
++"""
++
++import concurrent.futures
++import hashlib
++import json
++import os
++import re
++import shutil
++import sys
++import threading
++import time
++import urllib.request
++import zipfile
++
++CACHE = sys.argv[1]
++THUMBNAILS = os.path.join(CACHE, "thumbnails")
++RELEASE = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
++CURRENT = os.path.join(CACHE, "yt-dlp.json")
++WEEK = 7 * 24 * 3600
++
++output = threading.Lock()
++library = threading.Lock()
++downloaders = {}
++
++
++def say(*fields):
++    line = "\t".join(re.sub(r"[\t\r\n]+", " ", str(f)) for f in fields)
++    with output:
++        sys.stdout.write(line + "\n")
++        sys.stdout.flush()
++
++
++def fetch(url, limit=32 * 1024 * 1024):
++    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
++    with urllib.request.urlopen(request, timeout=30) as answer:
++        data = answer.read(limit + 1)
++    if len(data) > limit:
++        raise ValueError("too large")
++    return data
++
++
++def current():
++    try:
++        with open(CURRENT) as file:
++            state = json.load(file)
++        if os.path.isdir(os.path.join(CACHE, state["name"], "yt_dlp")):
++            return state
++    except (OSError, ValueError, KeyError, TypeError):
++        pass
++    return None
++
++
++def update():
++    """Gets the newest yt-dlp. True if that is another one than before."""
++    old = current()
++    sums = fetch(RELEASE + "SHA2-256SUMS", 65536).decode()
++    wanted = next(line.split()[0] for line in sums.splitlines()
++                  if line.split()[1:] == ["yt-dlp"])
++    name = "yt-dlp-" + wanted[:16]
++    if old is None or old["name"] != name:
++        data = fetch(RELEASE + "yt-dlp")
++        if hashlib.sha256(data).hexdigest() != wanted:
++            raise ValueError("yt-dlp arrived damaged")
++        archive = os.path.join(CACHE, "download")
++        with open(archive, "wb") as file:
++            file.write(data)
++        # Unpacked, Python can keep the compiled modules next to them.
++        target = os.path.join(CACHE, name)
++        shutil.rmtree(target + ".new", ignore_errors=True)
++        with zipfile.ZipFile(archive) as file:
++            file.extractall(target + ".new")
++        shutil.rmtree(target, ignore_errors=True)
++        os.rename(target + ".new", target)
++        os.remove(archive)
++    with open(CURRENT + ".new", "w") as file:
++        json.dump({"name": name, "checked": time.time()}, file)
++    os.replace(CURRENT + ".new", CURRENT)
++    # The one before may still be in use; the ones before that are not.
++    keep = {name, old["name"] if old else name}
++    for entry in os.listdir(CACHE):
++        if entry.startswith("yt-dlp-") and entry not in keep:
++            shutil.rmtree(os.path.join(CACHE, entry), ignore_errors=True)
++    return old is None or old["name"] != name
++
++
++class Quiet:
++    def debug(self, text):
++        pass
++
++    info = warning = error = debug
++
++
++def downloader(format=None):
++    """Under the lock: importing and setting up takes seconds."""
++    with library:
++        if format not in downloaders:
++            import yt_dlp
++            options = {
++                "quiet": True, "no_warnings": True, "logger": Quiet(),
++                "noplaylist": True, "socket_timeout": 20,
++                "cachedir": os.path.join(CACHE, "data"),
++            }
++            if format is None:
++                options["extract_flat"] = True
++            else:
++                options["format"] = format
++            downloaders[format] = yt_dlp.YoutubeDL(options)
++        return downloaders[format]
++
++
++def formats(height):
++    """H.264 for the chipset's decoder, which does not do 1080p at 60 fps."""
++    parts = []
++    if height > 720:
++        parts.append(f"bv*[vcodec^=avc1][height<={height}][height>=720]"
++                     "[fps<=30]+ba[ext=m4a]")
++    parts.append(f"bv*[vcodec^=avc1][height<={min(height, 720)}]+ba[ext=m4a]")
++    parts.append(f"b[vcodec^=avc1][height<={height}]")
++    return "/".join(parts)
++
++
++def picture(id):
++    path = os.path.join(THUMBNAILS, id + ".jpg")
++    try:
++        if not os.path.exists(path):
++            data = fetch(f"https://i.ytimg.com/vi/{id}/mqdefault.jpg", 1 << 20)
++            with open(path + ".new", "wb") as file:
++                file.write(data)
++            os.replace(path + ".new", path)
++        say("T", id, path)
++    except (OSError, ValueError):
++        pass    # it is shown without
++
++
++def search(request, text):
++    info = downloader().extract_info("ytsearch30:" + text, download=False)
++    for entry in info.get("entries") or []:
++        id = entry.get("id") or ""
++        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", id) \
++                or entry.get("live_status") in ("is_live", "is_upcoming"):
++            continue
++        say("R", request, id, entry.get("title") or id,
++            entry.get("channel") or entry.get("uploader") or "",
++            int(entry.get("duration") or 0), int(entry.get("view_count") or 0))
++        pictures.submit(picture, id)
++    say("D", request)
++
++
++def play(request, address, height):
++    if not re.match(r"https?://", address):
++        address = "https://www.youtube.com/watch?v=" + address
++    info = downloader(formats(int(height))).extract_info(address,
++                                                         download=False)
++    if info.get("entries"):
++        info = info["entries"][0]
++    if info.get("is_live"):
++        raise ValueError("ライブ配信には対応していません")
++    streams = info.get("requested_formats") or [info]
++    say("P", request, info.get("title") or "", int(info.get("duration") or 0),
++        streams[0].get("height") or 0, streams[0]["url"],
++        streams[1]["url"] if len(streams) > 1 else "")
++
++
++def handle(line, again):
++    command, request, *arguments = line.split("\t")
++    try:
++        {"search": search, "play": play}[command](request, *arguments)
++    except Exception as error:
++        text = re.sub(r"\x1b\[[0-9;]*m", "", str(error))
++        text = re.sub(r"^ERROR: (\[[^]]*\] )?([\w-]{11}: )?", "", text)
++        state = current()
++        # YouTube changes often: maybe there is a newer yt-dlp by now.
++        if not again and state and time.time() - state["checked"] > 3600:
++            say("S", "yt-dlp の更新を確認しています…")
++            try:
++                newer = update()
++            except Exception:
++                newer = False
++            say("S", "")
++            if newer:
++                with output:
++                    os.execv(sys.executable, [sys.executable, "-u", __file__,
++                                              CACHE, line])
++        say("E", request, text.split("; please report")[0][:300])
++
++
++def main():
++    os.makedirs(THUMBNAILS, exist_ok=True)
++    state = current()
++    if state is None:
++        say("S", "はじめての準備をしています (yt-dlp を取得中)…")
++        try:
++            update()
++        except Exception as error:
++            say("S", "yt-dlp を取得できません: " + str(error)[:200])
++            # Every request tries again below.
++        state = current()
++
++    def ready():
++        nonlocal state
++        with library:
++            if state is None:
++                update()
++                state = current()
++            path = os.path.join(CACHE, state["name"])
++            if path not in sys.path:
++                sys.path.insert(0, path)
++
++    def warm_up():
++        try:
++            ready()
++            say("S", "YouTube の準備をしています…")
++            downloader()
++            say("S", "")
++        except Exception as error:
++            say("S", "準備できません: " + str(error)[:200])
++            return
++        if time.time() - state["checked"] > WEEK:
++            try:
++                update()    # used from the next start on
++            except Exception:
++                pass
++        files = [os.path.join(THUMBNAILS, f) for f in os.listdir(THUMBNAILS)]
++        files.sort(key=os.path.getmtime)
++        for file in files[:-600]:
++            os.remove(file)
++
++    def work(line, again=False):
++        try:
++            ready()
++        except Exception as error:
++            say("E", line.split("\t")[1], "yt-dlp を取得できません: "
++                + str(error)[:200])
++            return
++        handle(line, again)
++
++    warm = threading.Thread(target=warm_up, daemon=True)
++    warm.start()
++    for line in sys.argv[2:]:
++        workers.submit(work, line, True)
++    # Not "for line in sys.stdin": after execv() nothing may be left in a
++    # buffer of the program before.
++    pending = b""
++    while True:
++        data = os.read(0, 4096)
++        if not data:
++            os._exit(0)
++        *lines, pending = (pending + data).split(b"\n")
++        for line in lines:
++            workers.submit(work, line.decode("utf-8", "replace"))
++
++
++pictures = concurrent.futures.ThreadPoolExecutor(3)
++workers = concurrent.futures.ThreadPoolExecutor(2)
++
++if __name__ == "__main__":
++    main()
+-- 
+2.53.0
+

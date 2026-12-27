@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:32:24 +0900
+Subject: [PATCH 04/22] atheroswifi: run the wireless switch task in its own
+ queue
+
+sc_tq is blocked while the interface is down, so the interface never
+came back, and taskqueue_thread's priority starves ic_tq.
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ .../network/wlan/atheroswifi/dev/ath/if_ath.c | 25 ++++++++++++++++---
+ .../wlan/atheroswifi/dev/ath/if_athvar.h      |  1 +
+ 2 files changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_ath.c b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_ath.c
+index 3adc74b185..065c5fa52e 100644
+--- a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_ath.c
++++ b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_ath.c
+@@ -1434,7 +1434,8 @@ ath_detach(struct ath_softc *sc)
+ 
+ 	if (sc->sc_rfkillpoll) {
+ 		callout_drain(&sc->sc_rfkill_ch);
+-		taskqueue_drain(sc->sc_tq, &sc->sc_rfkilltask);
++		taskqueue_drain(sc->sc_rfkilltq, &sc->sc_rfkilltask);
++		taskqueue_free(sc->sc_rfkilltq);
+ 	}
+ 
+ 	/*
+@@ -1930,7 +1931,7 @@ ath_suspend(struct ath_softc *sc)
+ 
+ 	if (sc->sc_rfkillpoll) {
+ 		callout_drain(&sc->sc_rfkill_ch);
+-		taskqueue_drain(sc->sc_tq, &sc->sc_rfkilltask);
++		taskqueue_drain(sc->sc_rfkilltq, &sc->sc_rfkilltask);
+ 	}
+ 
+ 	sc->sc_resume_up = ic->ic_nrunning != 0;
+@@ -6812,6 +6813,22 @@ ath_rfkill_attach(struct ath_softc *sc)
+ 	    || (rfsilent & 0x1) == 0)
+ 		return;
+ 
++	/*
++	 * NB: the task can't use sc_tq, that is blocked while the interface is
++	 * down. It polls until ic_tq has finished its work, so its priority must
++	 * not be higher than the one of ic_tq (which taskqueue_thread's is), or
++	 * that never gets to run.
++	 */
++	sc->sc_rfkilltq = taskqueue_create("ath_rfkill", M_NOWAIT,
++	    taskqueue_thread_enqueue, &sc->sc_rfkilltq);
++	if (sc->sc_rfkilltq == NULL)
++		return;
++	if (taskqueue_start_threads(&sc->sc_rfkilltq, 1, B_NORMAL_PRIORITY,
++	    "%s rfkill", device_get_nameunit(sc->sc_dev)) != 0) {
++		taskqueue_free(sc->sc_rfkilltq);
++		return;
++	}
++
+ 	sc->sc_rfsilentpol = (rfsilent >> 1) & 0x1;
+ 	sc->sc_rfsilentpin = (rfsilent >> 2) & 0x7;
+ 	sc->sc_rfkillpoll = 1;
+@@ -6866,10 +6883,10 @@ ath_rfkill_poll(void *arg)
+ 			device_printf(sc->sc_dev, "wireless switch turned %s\n",
+ 			    blocked ? "off" : "on");
+ 			sc->sc_rfkill = blocked;
+-			taskqueue_enqueue(sc->sc_tq, &sc->sc_rfkilltask);
++			taskqueue_enqueue(sc->sc_rfkilltq, &sc->sc_rfkilltask);
+ 		} else if (blocked && sc->sc_running) {
+ 			/* brought up while the switch is off */
+-			taskqueue_enqueue(sc->sc_tq, &sc->sc_rfkilltask);
++			taskqueue_enqueue(sc->sc_rfkilltq, &sc->sc_rfkilltask);
+ 		}
+ 	}
+ 
+diff --git a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_athvar.h b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_athvar.h
+index 9ff5e2d2c3..31571a2870 100644
+--- a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_athvar.h
++++ b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_athvar.h
+@@ -751,6 +751,7 @@ struct ath_softc {
+ 	int			sc_rfkill;	/* switch turned the radio off */
+ 	int			sc_rfkillled;	/* GPIO pin of the radio LED or -1 */
+ 	struct callout		sc_rfkill_ch;	/* rfkill switch polling */
++	struct taskqueue	*sc_rfkilltq;	/* runs sc_rfkilltask */
+ 	struct task		sc_rfkilltask;	/* rfkill switch change */
+ 
+ 	struct ath_descdma	sc_rxdma;	/* RX descriptors */
+-- 
+2.53.0
+

@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:28:35 +0900
+Subject: [PATCH 13/22] Time: keep trying to synchronize the clock at boot
+
+The network is reported as available before the name servers are known,
+so the only attempt could fail and the clock stayed wrong. The launch
+condition also could not tell a missing settings file from one that
+turns synchronizing off. Add "--boot", which checks the setting itself
+and tries again, less and less often, until it succeeds.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ data/launch/user              | 10 ++--------
+ src/preferences/time/Time.cpp | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/data/launch/user b/data/launch/user
+index 5a78c7c802..3a7a1bd312 100644
+--- a/data/launch/user
++++ b/data/launch/user
+@@ -55,14 +55,8 @@ target desktop {
+ 	}
+ 
+ 	job update-time {
+-		launch /system/preferences/Time --update
+-		# It is on by default: without the file nobody has turned it off.
+-		if {
+-			or {
+-				not file_exists ~/config/settings/networktime\ settings
+-				setting ~/config/settings/networktime\ settings "synchronize at boot"
+-			}
+-		}
++		# does nothing if "synchronize at boot" is turned off
++		launch /system/preferences/Time --boot
+ 		on network_available
+ 	}
+ 
+diff --git a/src/preferences/time/Time.cpp b/src/preferences/time/Time.cpp
+index eebdbf0c5d..8be0179682 100644
+--- a/src/preferences/time/Time.cpp
++++ b/src/preferences/time/Time.cpp
+@@ -96,10 +96,42 @@ TimeApplication::MessageReceived(BMessage* message)
+ }
+ 
+ 
++/*!	Synchronizes the clock when the system has started, if the user has not
++	turned that off. The network is reported as available before the name
++	servers are known, so this tries again until it succeeds.
++*/
++static int
++update_at_boot()
++{
++	const uint32 kMaxDelay = 600;
++	uint32 delay = 2;
++	while (true) {
++		// read them every time, as they are written back when destroyed and
++		// the user may have changed them meanwhile
++		{
++			Settings settings;
++			if (!settings.GetSynchronizeAtBoot())
++				return 0;
++
++			const char* errorString = NULL;
++			int32 errorCode = 0;
++			if (update_time(settings, &errorString, &errorCode) == B_OK)
++				return 0;
++		}
++
++		sleep(delay);
++		delay = min_c(delay * 2, kMaxDelay);
++	}
++}
++
++
+ int
+ main(int argc, char** argv)
+ {
+ 	if (argc > 1) {
++		if (strcmp(argv[1], "--boot") == 0)
++			return update_at_boot();
++
+ 		if (strcmp(argv[1], "--update") != 0) {
+ 			fprintf(stderr, "Usage: %s [--update]\n", argv[0]);
+ 			fprintf(stderr, "    --update    Optionally force an NTP clock sync and exit\n\n");
+-- 
+2.53.0
+

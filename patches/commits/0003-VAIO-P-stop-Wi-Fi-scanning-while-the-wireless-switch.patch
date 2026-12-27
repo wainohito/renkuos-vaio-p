@@ -1,0 +1,1337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:18:46 +0900
+Subject: [PATCH 03/22] VAIO P: stop Wi-Fi scanning while the wireless switch
+ is off
+
+atheroswifi watches the switch GPIO, suspends the interface while it is
+off, and drives the radio LED. The AR5416 HAL took the EEPROM value for
+an error code and never reported the switch.
+
+sony_ec is merged into sony_snc: both claimed the same ACPI device, so
+the brightness keys, backlight off and radio power code never ran.
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ build/jam/images/definitions/regular          |   1 -
+ .../dev/ath/ath_hal/ar5416/ar5416_attach.c    |   8 +-
+ .../network/wlan/atheroswifi/dev/ath/if_ath.c | 133 +++
+ .../wlan/atheroswifi/dev/ath/if_athvar.h      |   5 +
+ src/add-ons/kernel/drivers/power/Jamfile      |   1 -
+ .../kernel/drivers/power/sony_ec/Jamfile      |   7 -
+ .../kernel/drivers/power/sony_ec/sony_ec.cpp  | 776 ------------------
+ .../drivers/power/sony_snc/sony_snc.cpp       | 178 ++++
+ 8 files changed, 322 insertions(+), 787 deletions(-)
+ delete mode 100644 src/add-ons/kernel/drivers/power/sony_ec/Jamfile
+ delete mode 100644 src/add-ons/kernel/drivers/power/sony_ec/sony_ec.cpp
+
+diff --git a/build/jam/images/definitions/regular b/build/jam/images/definitions/regular
+index 4ef3e3fb60..0f72ba60a0 100644
+--- a/build/jam/images/definitions/regular
++++ b/build/jam/images/definitions/regular
+@@ -366,7 +366,6 @@ SYSTEM_ADD_ONS_DRIVERS_POWER += [ FFilterByBuildFeatures
+ 	acpi_lid@x86,x86_64
+ 	apple_smc@x86,x86_64
+ 	axp288@x86,x86_64
+-	sony_ec@x86,x86_64
+ 	sony_snc@x86,x86_64
+ 	thinkpad_hkey@x86,x86_64
+ ] ;
+diff --git a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/ath_hal/ar5416/ar5416_attach.c b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/ath_hal/ar5416/ar5416_attach.c
+index 05b2cdd5e3..395c78d782 100644
+--- a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/ath_hal/ar5416/ar5416_attach.c
++++ b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/ath_hal/ar5416/ar5416_attach.c
+@@ -1026,8 +1026,12 @@ ar5416FillCapabilityInfo(struct ath_hal *ah)
+ 	if (AR_SREV_OWL(ah))
+ 		pCap->halHasBBReadWar = AH_TRUE;
+ 
+-	if (ath_hal_eepromGetFlag(ah, AR_EEP_RFKILL) &&
+-	    ath_hal_eepromGet(ah, AR_EEP_RFSILENT, &ahpriv->ah_rfsilent) == HAL_OK) {
++	/*
++	 * NB: the EEPROM code of these chips returns the value itself, not a
++	 * status. Bit 0 tells whether there is a switch.
++	 */
++	ahpriv->ah_rfsilent = ath_hal_eepromGet(ah, AR_EEP_RFSILENT, AH_NULL);
++	if ((ahpriv->ah_rfsilent & 0x1) != 0) {
+ 		/* NB: enabled by default */
+ 		ahpriv->ah_rfkillEnabled = AH_TRUE;
+ 		pCap->halRfSilentSupport = AH_TRUE;
+diff --git a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_ath.c b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_ath.c
+index adb9d94645..3adc74b185 100644
+--- a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_ath.c
++++ b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_ath.c
+@@ -162,6 +162,10 @@ static int	ath_reset_vap(struct ieee80211vap *, u_long);
+ static int	ath_transmit(struct ieee80211com *, struct mbuf *);
+ static void	ath_watchdog(void *);
+ static void	ath_parent(struct ieee80211com *);
++static void	ath_rfkill_attach(struct ath_softc *);
++static void	ath_rfkill_start(struct ath_softc *);
++static void	ath_rfkill_poll(void *);
++static void	ath_rfkill_proc(void *, int);
+ static void	ath_fatal_proc(void *, int);
+ static void	ath_bmiss_vap(struct ieee80211vap *);
+ static void	ath_bmiss_proc(void *, int);
+@@ -1384,6 +1388,8 @@ ath_attach(u_int16_t devid, struct ath_softc *sc)
+ 		ieee80211_announce(ic);
+ 	ath_announce(sc);
+ 
++	ath_rfkill_attach(sc);
++
+ 	/*
+ 	 * Put it to sleep for now.
+ 	 */
+@@ -1391,6 +1397,8 @@ ath_attach(u_int16_t devid, struct ath_softc *sc)
+ 	ath_power_setpower(sc, HAL_PM_FULL_SLEEP, 1);
+ 	ATH_UNLOCK(sc);
+ 
++	ath_rfkill_start(sc);
++
+ 	return 0;
+ bad2:
+ 	ath_tx_cleanup(sc);
+@@ -1424,6 +1432,11 @@ ath_detach(struct ath_softc *sc)
+ 	 * Other than that, it's straightforward...
+ 	 */
+ 
++	if (sc->sc_rfkillpoll) {
++		callout_drain(&sc->sc_rfkill_ch);
++		taskqueue_drain(sc->sc_tq, &sc->sc_rfkilltask);
++	}
++
+ 	/*
+ 	 * XXX Wake the hardware up first.  ath_stop() will still
+ 	 * wake it up first, but I'd rather do it here just to
+@@ -1915,6 +1928,11 @@ ath_suspend(struct ath_softc *sc)
+ {
+ 	struct ieee80211com *ic = &sc->sc_ic;
+ 
++	if (sc->sc_rfkillpoll) {
++		callout_drain(&sc->sc_rfkill_ch);
++		taskqueue_drain(sc->sc_tq, &sc->sc_rfkilltask);
++	}
++
+ 	sc->sc_resume_up = ic->ic_nrunning != 0;
+ 
+ 	ieee80211_suspend_all(ic);
+@@ -2061,6 +2079,8 @@ ath_resume(struct ath_softc *sc)
+ 	ath_power_restore_power_state(sc);
+ 	ATH_UNLOCK(sc);
+ 
++	ath_rfkill_start(sc);
++
+ 	/* XXX beacons ? */
+ }
+ 
+@@ -6771,6 +6791,119 @@ ath_watchdog(void *arg)
+ 	callout_schedule(&sc->sc_wd_ch, hz);
+ }
+ 
++/*
++ * The wireless switch of a laptop is wired to a GPIO of the NIC. It cuts the
++ * radio off by itself, but unless the driver takes notice the 802.11 layer
++ * keeps scanning with a dead radio.
++ */
++static void
++ath_rfkill_attach(struct ath_softc *sc)
++{
++	struct ath_hal *ah = sc->sc_ah;
++	u_int rfsilent = 0;
++
++	callout_init_mtx(&sc->sc_rfkill_ch, &sc->sc_mtx, 0);
++	TASK_INIT(&sc->sc_rfkilltask, 0, ath_rfkill_proc, sc);
++
++	sc->sc_rfkillled = -1;
++
++	/* EEPROM: bit 0 switch present, bit 1 polarity, bits 2-4 GPIO */
++	if (!ath_hal_hasrfsilent(ah) || !ath_hal_getrfsilent(ah, &rfsilent)
++	    || (rfsilent & 0x1) == 0)
++		return;
++
++	sc->sc_rfsilentpol = (rfsilent >> 1) & 0x1;
++	sc->sc_rfsilentpin = (rfsilent >> 2) & 0x7;
++	sc->sc_rfkillpoll = 1;
++
++	/* The AR9280 reference design has a low active LED on GPIO 1. */
++	if (ah->ah_devid == AR9280_DEVID_PCIE && !sc->sc_softled
++	    && !sc->sc_hardled && sc->sc_rfsilentpin != 1)
++		sc->sc_rfkillled = 1;
++
++	device_printf(sc->sc_dev, "wireless switch on GPIO %u, off when %s\n",
++	    sc->sc_rfsilentpin, sc->sc_rfsilentpol ? "high" : "low");
++}
++
++static void
++ath_rfkill_start(struct ath_softc *sc)
++{
++
++	if (!sc->sc_rfkillpoll)
++		return;
++
++	ATH_LOCK(sc);
++	callout_reset(&sc->sc_rfkill_ch, hz, ath_rfkill_poll, sc);
++	ATH_UNLOCK(sc);
++}
++
++static void
++ath_rfkill_poll(void *arg)
++{
++	struct ath_softc *sc = arg;
++	uint32_t value;
++	int blocked;
++
++	ATH_LOCK_ASSERT(sc);
++
++	if (sc->sc_invalid)
++		return;
++
++	ath_power_set_power_state(sc, HAL_PM_AWAKE);
++	value = ath_hal_gpioget(sc->sc_ah, sc->sc_rfsilentpin);
++	if (value != 0xffffffff && sc->sc_rfkillled >= 0) {
++		/* Set it every time, a chip reset loses the configuration. */
++		blocked = (value != 0) == sc->sc_rfsilentpol;
++		ath_hal_gpioset(sc->sc_ah, sc->sc_rfkillled, blocked);
++		ath_hal_gpioCfgOutput(sc->sc_ah, sc->sc_rfkillled,
++		    HAL_GPIO_OUTPUT_MUX_AS_OUTPUT);
++	}
++	ath_power_restore_power_state(sc);
++
++	if (value != 0xffffffff) {
++		blocked = (value != 0) == sc->sc_rfsilentpol;
++		if (blocked != sc->sc_rfkill) {
++			device_printf(sc->sc_dev, "wireless switch turned %s\n",
++			    blocked ? "off" : "on");
++			sc->sc_rfkill = blocked;
++			taskqueue_enqueue(sc->sc_tq, &sc->sc_rfkilltask);
++		} else if (blocked && sc->sc_running) {
++			/* brought up while the switch is off */
++			taskqueue_enqueue(sc->sc_tq, &sc->sc_rfkilltask);
++		}
++	}
++
++	callout_reset(&sc->sc_rfkill_ch, hz, ath_rfkill_poll, sc);
++}
++
++static void
++ath_rfkill_proc(void *arg, int pending)
++{
++	struct ath_softc *sc = arg;
++	struct ieee80211com *ic = &sc->sc_ic;
++	struct ieee80211vap *vap;
++	int blocked;
++
++	ATH_LOCK(sc);
++	blocked = sc->sc_rfkill;
++	ATH_UNLOCK(sc);
++
++	if (blocked) {
++		ieee80211_suspend_all(ic);
++		return;
++	}
++
++	/* Leave alone what was marked down in the meantime. */
++	IEEE80211_LOCK(ic);
++	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
++		if ((vap->iv_ifp->if_flags & IFF_UP) == 0)
++			vap->iv_flags_ext &= ~IEEE80211_FEXT_RESUME;
++	}
++	IEEE80211_UNLOCK(ic);
++
++	ieee80211_resume_all(ic);
++}
++
+ static void
+ ath_parent(struct ieee80211com *ic)
+ {
+diff --git a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_athvar.h b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_athvar.h
+index eb05df258a..9ff5e2d2c3 100644
+--- a/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_athvar.h
++++ b/src/add-ons/kernel/drivers/network/wlan/atheroswifi/dev/ath/if_athvar.h
+@@ -747,6 +747,11 @@ struct ath_softc {
+ 
+ 	u_int			sc_rfsilentpin;	/* GPIO pin for rfkill int */
+ 	u_int			sc_rfsilentpol;	/* pin setting for rfkill on */
++	int			sc_rfkillpoll;	/* watch the rfkill switch */
++	int			sc_rfkill;	/* switch turned the radio off */
++	int			sc_rfkillled;	/* GPIO pin of the radio LED or -1 */
++	struct callout		sc_rfkill_ch;	/* rfkill switch polling */
++	struct task		sc_rfkilltask;	/* rfkill switch change */
+ 
+ 	struct ath_descdma	sc_rxdma;	/* RX descriptors */
+ 	ath_bufhead		sc_rxbuf;	/* receive buffer */
+diff --git a/src/add-ons/kernel/drivers/power/Jamfile b/src/add-ons/kernel/drivers/power/Jamfile
+index 033f29edb2..8f44bf9b97 100644
+--- a/src/add-ons/kernel/drivers/power/Jamfile
++++ b/src/add-ons/kernel/drivers/power/Jamfile
+@@ -16,6 +16,5 @@ SubInclude HAIKU_TOP src add-ons kernel drivers power intel_energy ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers power intel_cpu_thermal ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers power jh7110_thermal ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers power pch_thermal ;
+-SubInclude HAIKU_TOP src add-ons kernel drivers power sony_ec ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers power sony_snc ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers power thinkpad_hkey ;
+diff --git a/src/add-ons/kernel/drivers/power/sony_ec/Jamfile b/src/add-ons/kernel/drivers/power/sony_ec/Jamfile
+deleted file mode 100644
+index f7d6080a04..0000000000
+--- a/src/add-ons/kernel/drivers/power/sony_ec/Jamfile
++++ /dev/null
+@@ -1,7 +0,0 @@
+-SubDir HAIKU_TOP src add-ons kernel drivers power sony_ec ;
+-
+-UsePrivateKernelHeaders ;
+-
+-KernelAddon sony_ec :
+-	sony_ec.cpp
+-	;
+diff --git a/src/add-ons/kernel/drivers/power/sony_ec/sony_ec.cpp b/src/add-ons/kernel/drivers/power/sony_ec/sony_ec.cpp
+deleted file mode 100644
+index 8e2760c67c..0000000000
+--- a/src/add-ons/kernel/drivers/power/sony_ec/sony_ec.cpp
++++ /dev/null
+@@ -1,776 +0,0 @@
+-/*
+- * Copyright 2026, Haiku, Inc. All rights reserved.
+- * Distributed under the terms of the MIT License.
+- *
+- * Driver for the Sony "SNC" notebook control ACPI device (HID "SNY5001"),
+- * found on Sony VAIO laptops of this era.
+- *
+- * This does NOT reimplement Linux's sony-laptop.c (which is GPL licensed
+- * and can't be copied into this MIT-licensed tree); it's an independent
+- * implementation written from an understanding of the SNC calling
+- * convention gathered by reading that driver, Sony's own published ACPI
+- * SNC readme, and this model's disassembled DSDT. The convention, in
+- * short:
+- *
+- *   - The SNC device exposes up to 16 "capability" slots. Calling SN00
+- *     with an argument of (slot + 0x20) returns the vendor-defined
+- *     "handle" value assigned to that slot on this particular model (0
+- *     if unused). Which handle ends up in which slot is BIOS/model
+- *     specific and has to be discovered at runtime -- there is no fixed
+- *     mapping.
+- *   - SN02 takes a bitmask (obtained via SN00 with argument 0x10) and
+- *     enables ACPI Notify events for the capabilities present.
+- *   - Runtime ACPI Notify events on the SNC device use codes of
+- *     (0x90 + slot), i.e. they identify a slot, not a handle directly;
+- *     the handle has to be looked back up from the table above.
+- *   - SN05 acknowledges/clears an event for a given slot.
+- *   - SN07 dispatches to a per-handle sub-function, selected by the
+- *     argument's bit 8-15 (bit 16-23 is a further control byte for
+- *     writes). On this model, handle 0x0124 is the wireless kill switch:
+- *     sub-function 3 reads the persistent H8EC.WLPW (radio power) and
+- *     H8EC.WLSL (status LED) bits back (bit 0 / bit 1 of the result),
+- *     sub-function 4 writes them the same way. The indicator LED next to
+- *     the switch does not visibly respond to H8EC.WLSL either way (0 or
+- *     1, confirmed via direct register readback) -- it appears to be
+- *     wired directly to the physical switch rather than driven by the
+- *     EC, so this driver no longer tries to control it.
+- *   - Screen brightness is a separate, simpler pair of methods: GBRT
+- *     (get, no argument) and SBRT (set, one integer argument), which
+- *     don't go through the capability table at all.
+- */
+-
+-
+-#include <ACPI.h>
+-#include <PCI.h>
+-#include <bus/PCI.h>
+-#include <drivers/backlight.h>
+-
+-#include <KernelExport.h>
+-#include <stdio.h>
+-
+-#include <stdlib.h>
+-#include <string.h>
+-
+-
+-#define SONY_EC_MODULE_NAME "drivers/power/sony_ec/driver_v1"
+-#define SONY_EC_DEVICE_MODULE_NAME "drivers/power/sony_ec/device_v1"
+-
+-#define SONY_EC_HID "SNY5001"
+-
+-#define SONY_EC_CAP_SLOT_COUNT 16
+-#define SONY_EC_CAP_SLOT_BASE 0x20
+-#define SONY_EC_EVENT_BASE 0x90
+-
+-#define ERROR(x...)	dprintf("sony_ec: " x)
+-#define TRACE(x...)	dprintf("sony_ec: " x)
+-
+-
+-static device_manager_info *sDeviceManager;
+-static struct acpi_module_info *sAcpi;
+-static pci_module_info *sPci;
+-
+-// SBRT (see below) only ever gets as far as the SNC's own scratch register
+-// (LCDB/BCLP) and a "backlight changed" notification (ASLE) meant for the
+-// Intel graphics driver to act on; nothing acts on it without that driver,
+-// which Haiku doesn't have for this PowerVR SGX-based Poulsbo/GMA500 chip
+-// (see the "graphics acceleration" entry in the VAIO P README). This was
+-// first attempted by guessing the classic Intel mobile "BLC_PWM_CTL" MMIO
+-// register (bits 31:16 period, bits 15:0 duty) -- it visibly changed the
+-// backlight, proving *some* register in that guessed offset affects it,
+-// but the perceived brightness order across levels 0-8 was scrambled, not
+-// monotonic, even though the computed duty cycle written was confirmed
+-// monotonic via readback. That's consistent with having hit the wrong
+-// register/offset for this chip's actual display-block layout (Poulsbo's
+-// SCH-integrated GPU isn't guaranteed to match mainline i915's memory
+-// map) rather than a real duty-cycle-vs-perception mismatch.
+-//
+-// The Intel SCH US15W datasheet (doc 319537, Graphics/Video/Display D2:F0
+-// section) documents the real mechanism instead: the "LBB" (Legacy
+-// Backlight Brightness) register at PCI config offset 0xF4, bits 7:0 --
+-// a plain 0 (dimmest) - 255 (brightest) value, no period/duty math
+-// needed. The datasheet explicitly notes that writing only the low byte
+-// (not a 16- or 32-bit access touching the upper "scratch trigger" bits
+-// at 0xF5-0xF7) avoids generating a display event interrupt, so this
+-// writes exactly one byte.
+-#define POULSBO_GFX_VENDOR_ID	0x8086
+-#define POULSBO_GFX_DEVICE_ID	0x8108
+-#define LBB_REGISTER_OFFSET		0xF4
+-
+-static bool sGfxFound;
+-static uint8 sGfxBus, sGfxDevice, sGfxFunction;
+-
+-
+-typedef struct {
+-	device_node *node;
+-	acpi_device_module_info *acpi;
+-	acpi_device acpi_cookie;
+-
+-	uint16 capabilities[SONY_EC_CAP_SLOT_COUNT];
+-	uint32 brightness;
+-} sony_ec_device_info;
+-
+-static sony_ec_device_info *sSonyEcDevice;
+-
+-static status_t sony_ec_set_brightness(sony_ec_device_info *device,
+-	uint32 level);
+-
+-
+-static status_t
+-sony_ec_call_int(sony_ec_device_info *device, const char *method,
+-	bool hasArgument, uint32 argument, uint32 *_result)
+-{
+-	acpi_object_type argumentObject;
+-	acpi_objects arguments;
+-	acpi_objects *argumentsPointer = NULL;
+-
+-	if (hasArgument) {
+-		argumentObject.object_type = ACPI_TYPE_INTEGER;
+-		argumentObject.integer.integer = argument;
+-		arguments.count = 1;
+-		arguments.pointer = &argumentObject;
+-		argumentsPointer = &arguments;
+-	}
+-
+-	uint8 resultBuffer[64];
+-	memset(resultBuffer, 0, sizeof(resultBuffer));
+-	acpi_data buffer;
+-	buffer.pointer = resultBuffer;
+-	buffer.length = sizeof(resultBuffer);
+-
+-	status_t status = device->acpi->evaluate_method(device->acpi_cookie,
+-		method, argumentsPointer, &buffer);
+-	if (status != B_OK)
+-		return status;
+-
+-	// Some SNC methods (SBRT in particular) are setters with no meaningful
+-	// return value -- the AML has no Return statement, so the buffer stays
+-	// empty. That's not a failure: the method call itself already
+-	// succeeded above. Only decode a result if the callee actually wants
+-	// one and something recognizable came back; otherwise just report
+-	// success with *_result left untouched.
+-	if (buffer.length == 0)
+-		return B_OK;
+-
+-	acpi_object_type *object = (acpi_object_type *)buffer.pointer;
+-	if (object->object_type == ACPI_TYPE_INTEGER) {
+-		*_result = (uint32)object->integer.integer;
+-		return B_OK;
+-	}
+-
+-	if (object->object_type == ACPI_TYPE_BUFFER && object->buffer.length >= 1) {
+-		uint32 value = 0;
+-		size_t count = min_c(object->buffer.length, sizeof(value));
+-		memcpy(&value, object->buffer.buffer, count);
+-		*_result = value;
+-		return B_OK;
+-	}
+-
+-	return B_OK;
+-}
+-
+-
+-static status_t
+-sony_ec_call_handle(sony_ec_device_info *device, uint16 handle,
+-	uint32 argument, uint32 *_result)
+-{
+-	for (int32 i = 0; i < SONY_EC_CAP_SLOT_COUNT; i++) {
+-		if (device->capabilities[i] != handle)
+-			continue;
+-
+-		return sony_ec_call_int(device, "SN07", true, i | argument, _result);
+-	}
+-
+-	return B_ENTRY_NOT_FOUND;
+-}
+-
+-
+-static void
+-sony_ec_probe_capabilities(sony_ec_device_info *device)
+-{
+-	for (int32 i = 0; i < SONY_EC_CAP_SLOT_COUNT; i++) {
+-		uint32 result = 0;
+-		status_t status = sony_ec_call_int(device, "SN00", true,
+-			SONY_EC_CAP_SLOT_BASE + i, &result);
+-		device->capabilities[i] = (status == B_OK) ? (uint16)result : 0;
+-		if (status == B_OK && result != 0) {
+-			TRACE("capability slot %" B_PRId32 ": handle 0x%04" B_PRIx32
+-				"\n", i, result);
+-		}
+-	}
+-
+-	// The hotkey handles need to be "armed" once with a 0 argument before
+-	// they start generating Notify events for Fn key presses -- unlike
+-	// e.g. the wireless kill switch handle, which reports events out of
+-	// the box.
+-	static const uint16 kHotkeyHandles[] = { 0x0100, 0x0101, 0x0102, 0x0127 };
+-	for (size_t i = 0; i < B_COUNT_OF(kHotkeyHandles); i++) {
+-		uint32 result = 0;
+-		status_t status = sony_ec_call_handle(device, kHotkeyHandles[i], 0,
+-			&result);
+-		if (status == B_OK) {
+-			TRACE("armed hotkey handle 0x%04x\n", kHotkeyHandles[i]);
+-		}
+-	}
+-
+-	uint32 brightness = 0;
+-	if (sony_ec_call_int(device, "GBRT", false, 0, &brightness) == B_OK) {
+-		device->brightness = brightness;
+-		TRACE("current brightness (GBRT): %" B_PRIu32 "\n", brightness);
+-	} else {
+-		TRACE("GBRT not available on this model\n");
+-	}
+-
+-	uint32 eventMask = 0;
+-	if (sony_ec_call_int(device, "SN00", true, 0x10, &eventMask) == B_OK) {
+-		uint32 enableResult = 0;
+-		status_t status = sony_ec_call_int(device, "SN02", true, eventMask,
+-			&enableResult);
+-		TRACE("enabling events (mask 0x%04" B_PRIx32 "): %s\n", eventMask,
+-			strerror(status));
+-	}
+-}
+-
+-
+-static void
+-sony_ec_notify_handler(acpi_handle _device, uint32 value, void *context)
+-{
+-	sony_ec_device_info *device = (sony_ec_device_info *)context;
+-
+-	TRACE("notify event 0x%04" B_PRIx32 "\n", value);
+-
+-	if (value < SONY_EC_EVENT_BASE)
+-		return;
+-
+-	uint32 offset = value - SONY_EC_EVENT_BASE;
+-	if (offset >= SONY_EC_CAP_SLOT_COUNT) {
+-		ERROR("notify event 0x%04" B_PRIx32 " is outside the capability "
+-			"table\n", value);
+-		return;
+-	}
+-
+-	TRACE("notify event 0x%04" B_PRIx32 " -> slot %" B_PRIu32
+-		" -> handle 0x%04x\n", value, offset, device->capabilities[offset]);
+-
+-	uint32 clearResult = 0;
+-	sony_ec_call_int(device, "SN05", true, 1 << offset, &clearResult);
+-
+-	if (device->capabilities[offset] == 0x0124) {
+-		// Wireless switch changed state. Re-request WLAN power on (handle
+-		// 0x0124, sub-function 4) every time this fires, not just once at
+-		// boot -- the DSDT's F124 method only turns H8EC.WLPW on when
+-		// explicitly asked to (it unconditionally zeroes it when the
+-		// hardware RF-kill line is asserted, i.e. switch off, but does
+-		// NOT automatically restore it when the switch goes back on). A
+-		// single boot-time-only request left the radio never coming back
+-		// after an off/on cycle. This runs well after boot, triggered only
+-		// by an actual physical toggle, so it doesn't collide with the
+-		// USB/ATA enumeration window a boot-time call did.
+-		//
+-		// The control byte's bit 0x01 maps to H8EC.WLPW (radio power) and
+-		// bit 0x02 maps to H8EC.WLSL (status LED); both are set here to
+-		// match the DSDT's own intent, though WLSL has been confirmed (via
+-		// direct register readback) to have no visible effect on the
+-		// physical indicator LED on this unit -- it appears to be hardware
+-		// wired to the switch rather than EC controlled.
+-		uint32 wlanPowerResult = 0;
+-		status_t wlanPowerStatus = sony_ec_call_handle(device, 0x0124,
+-			0x030400, &wlanPowerResult);
+-		TRACE("wireless switch toggled: re-requesting WLAN power on: %s\n",
+-			strerror(wlanPowerStatus));
+-
+-		// Also request Bluetooth power (sub-function 6 writes H8EC.BTPW/
+-		// BTSL, the BT analogs of WLPW/WLSL; sub-function 5 reads them
+-		// back). The internal Bluetooth module's USB port detects a
+-		// connection (its presence pull-up runs off standby power) but the
+-		// module never answers a single control transfer -- exactly what a
+-		// logic-power-gated device looks like -- and nothing anywhere ever
+-		// turns BTPW on: Haiku has no Sony BT power driver, and the EC
+-		// doesn't do it by itself on switch-on either (same as it doesn't
+-		// for WLPW above).
+-		uint32 btPowerResult = 0;
+-		status_t btPowerStatus = sony_ec_call_handle(device, 0x0124,
+-			0x030600, &btPowerResult);
+-		uint32 btStateResult = 0;
+-		status_t btStateStatus = sony_ec_call_handle(device, 0x0124,
+-			0x0500, &btStateResult);
+-		TRACE("wireless switch toggled: requesting BT power on: %s, "
+-			"readback (sub-function 5): %s, value 0x%04" B_PRIx32 "\n",
+-			strerror(btPowerStatus), strerror(btStateStatus), btStateResult);
+-	} else if (device->capabilities[offset] == 0x0100) {
+-		// Per this model's DSDT: handle 0x0100 is a shared notify for every
+-		// Fn+Fn-row key (F1-F12 all funnel into the same EC query numbers,
+-		// _Q0A/_Q0B, and the same SNNE(0x0100) call) -- unlike 0x0124, it
+-		// does NOT identify which key by itself. Immediately before firing
+-		// the notify, the DSDT stashes the actual key code from
+-		// H8EC.HKCD into SNC.ECR; F100's sub-function 2 (BUF1 = 2) reads
+-		// that back as BUF0. Log the raw code here -- undocumented outside
+-		// this table, and deliberately not guessed from Linux's
+-		// sony-laptop.c (see the file header) -- so a real Fn+F1..F12 press
+-		// can be matched key-by-key to its code before wiring up actual
+-		// actions (brightness, volume, etc.).
+-		uint32 hotkeyResult = 0;
+-		status_t hotkeyStatus = sony_ec_call_handle(device, 0x0100, 0x0200,
+-			&hotkeyResult);
+-		// SNCF() returns the whole 4-byte BUFF reinterpreted as a Dword --
+-		// F100's sub-function 2 only overwrites BUF0 (the low byte) with
+-		// ECR, so BUF1 (the sub-function selector we sent, 0x02) is still
+-		// sitting in the next byte up. Only BUF0 is the actual key code.
+-		uint32 hotkeyCode = hotkeyResult & 0xFF;
+-		TRACE("hotkey (handle 0x0100): read code %s, value 0x%02" B_PRIx32
+-			"\n", strerror(hotkeyStatus), hotkeyCode);
+-
+-		// Empirically matched on real hardware by pressing Fn+F5 and
+-		// Fn+F6 in isolation (an earlier guess, matching these codes to
+-		// F2-F7 by the order all twelve Fn+Fn-row keys fired in, put
+-		// brightness at 0x09/0x0a -- wrong, confirmed by this direct
+-		// test): Fn+F5 -> 0x05/0x85, Fn+F6 -> 0x06/0x86. Which half of
+-		// each pair is press vs. release isn't confirmed -- acting on the
+-		// 0x80-clear code only, to fire once per key rather than twice.
+-		// Direction (F5=down vs. up) isn't confirmed either; swap the two
+-		// branches below if it turns out backwards.
+-		//
+-		// Volume and any display-output toggle keys have no equivalent
+-		// ACPI method on this model -- nothing in the DSDT reads back or
+-		// sets them the way GBRT/SBRT do for brightness -- so wiring
+-		// those up would mean synthesizing input events for the
+-		// input_server/media mixer, a materially bigger change than this
+-		// driver's scope.
+-		if (hotkeyCode == 0x05 && device->brightness > 0)
+-			sony_ec_set_brightness(device, device->brightness - 1);
+-		else if (hotkeyCode == 0x06)
+-			sony_ec_set_brightness(device, device->brightness + 1);
+-	} else {
+-		// Handles other than 0x0124/0x0100 aren't acted on yet. Log which
+-		// handle each one is so it can be matched to a real Fn-key press
+-		// from syslog before wiring up a handler.
+-		TRACE("unhandled notify event, handle 0x%04x\n",
+-			device->capabilities[offset]);
+-	}
+-}
+-
+-
+-//	#pragma mark - device module API
+-
+-
+-static status_t
+-sony_ec_init_device(void *_cookie, void **cookie)
+-{
+-	// sSonyEcDevice is set up eagerly in sony_ec_register_child_devices(),
+-	// since init_device() is only called once something actually opens
+-	// power/sony_ec/0 -- and nothing does by default. We still want the
+-	// capability table probed and the notify handler installed
+-	// unconditionally at boot, not only if/when a client shows up.
+-	if (sSonyEcDevice == NULL) {
+-		ERROR("init_device called without a set up device\n");
+-		return B_ERROR;
+-	}
+-
+-	*cookie = sSonyEcDevice;
+-	return B_OK;
+-}
+-
+-
+-static void
+-sony_ec_uninit_device(void *_cookie)
+-{
+-	// The device is torn down in sony_ec_uninit_driver(), not here, since
+-	// it was set up outside of the open()-triggered init_device() lifecycle
+-	// too. Nothing to do per-close.
+-}
+-
+-
+-static status_t
+-sony_ec_open(void *_cookie, const char *path, int flags, void **cookie)
+-{
+-	*cookie = _cookie;
+-	return B_OK;
+-}
+-
+-
+-static status_t
+-sony_ec_read(void *_cookie, off_t position, void *buffer, size_t *numBytes)
+-{
+-	sony_ec_device_info *device = (sony_ec_device_info *)_cookie;
+-	if (*numBytes < sizeof(uint32)) {
+-		*numBytes = 0;
+-		return B_IO_ERROR;
+-	}
+-
+-	if (user_memcpy(buffer, &device->brightness, sizeof(uint32)) < B_OK)
+-		return B_BAD_ADDRESS;
+-
+-	*numBytes = sizeof(uint32);
+-	return B_OK;
+-}
+-
+-
+-static void
+-sony_ec_init_backlight(void)
+-{
+-	pci_info info;
+-	for (long i = 0; sPci->get_nth_pci_info(i, &info) == B_OK; i++) {
+-		if (info.vendor_id != POULSBO_GFX_VENDOR_ID
+-			|| info.device_id != POULSBO_GFX_DEVICE_ID) {
+-			continue;
+-		}
+-
+-		sGfxBus = info.bus;
+-		sGfxDevice = info.device;
+-		sGfxFunction = info.function;
+-		sGfxFound = true;
+-
+-		uint32 initial = sPci->read_pci_config(sGfxBus, sGfxDevice,
+-			sGfxFunction, LBB_REGISTER_OFFSET, 1);
+-		TRACE("backlight: found graphics controller at %u:%u:%u, "
+-			"LBB=%" B_PRIu32 "\n", sGfxBus, sGfxDevice, sGfxFunction,
+-			initial);
+-		return;
+-	}
+-
+-	TRACE("backlight: no Poulsbo graphics controller found\n");
+-}
+-
+-
+-static void
+-sony_ec_set_backlight_lbb(uint32 level)
+-{
+-	if (!sGfxFound)
+-		return;
+-
+-	uint32 value = (255 * level) / 8;
+-	sPci->write_pci_config(sGfxBus, sGfxDevice, sGfxFunction,
+-		LBB_REGISTER_OFFSET, 1, value);
+-	TRACE("backlight: LBB set to %" B_PRIu32 "/255\n", value);
+-}
+-
+-
+-// Panel backlight power, exposed to the graphics driver through the optional
+-// generic/backlight module. The VESA BIOS DPMS call cannot reach this panel's
+-// backlight (it lives in an SCH chipset register), so without this, blanking
+-// the screen leaves the backlight fully lit and only the image goes black --
+-// which wastes almost all of the power the blank was supposed to save.
+-//
+-// The level is deliberately not pushed through SBRT here: this is a transient
+-// power state, not a user brightness change, so the EC's notion of the current
+-// brightness is left untouched and the panel comes back exactly as the user
+-// had it.
+-static uint32 sBacklightSavedLevel;
+-static bool sBacklightOff;
+-
+-
+-static status_t
+-sony_ec_backlight_set_power(bool on)
+-{
+-	if (!sGfxFound)
+-		return B_NOT_SUPPORTED;
+-
+-	if (on) {
+-		if (!sBacklightOff)
+-			return B_OK;
+-		sBacklightOff = false;
+-		sony_ec_set_backlight_lbb(sBacklightSavedLevel);
+-		TRACE("backlight: restored to %" B_PRIu32 "\n", sBacklightSavedLevel);
+-	} else {
+-		if (sBacklightOff)
+-			return B_OK;
+-		sBacklightSavedLevel = sSonyEcDevice != NULL
+-			? sSonyEcDevice->brightness : 8;
+-		sBacklightOff = true;
+-		sony_ec_set_backlight_lbb(0);
+-		TRACE("backlight: off (saved level %" B_PRIu32 ")\n",
+-			sBacklightSavedLevel);
+-	}
+-
+-	return B_OK;
+-}
+-
+-
+-static backlight_module_info sSonyEcBacklightModule = {
+-	{
+-		BACKLIGHT_MODULE_NAME,
+-		0,
+-		NULL
+-	},
+-
+-	sony_ec_backlight_set_power
+-};
+-
+-
+-static status_t
+-sony_ec_set_brightness(sony_ec_device_info *device, uint32 level)
+-{
+-	if (level > 8)
+-		level = 8;
+-
+-	sony_ec_set_backlight_lbb(level);
+-
+-	uint32 result = 0;
+-	status_t status = sony_ec_call_int(device, "SBRT", true, level, &result);
+-	if (status == B_OK) {
+-		device->brightness = level;
+-		TRACE("brightness set to %" B_PRIu32 " (SBRT)\n", level);
+-	} else {
+-		ERROR("SBRT failed: %s\n", strerror(status));
+-	}
+-
+-	// Read the level straight back from the EC (not just device->brightness,
+-	// which we just set locally): if this still reports the OLD value, SBRT
+-	// is a no-op on this model at the ACPI level. If it reports the NEW
+-	// value, the EC accepted it, but whatever's between the EC and the
+-	// actual panel backlight isn't responding -- a different, hardware-
+-	// level problem this driver can't do anything more about.
+-	uint32 readBack = 0xffffffff;
+-	status_t readStatus = sony_ec_call_int(device, "GBRT", false, 0,
+-		&readBack);
+-	TRACE("brightness read-back after SBRT: status %s, value %" B_PRIu32
+-		"\n", strerror(readStatus), readBack);
+-
+-	return status;
+-}
+-
+-
+-static status_t
+-sony_ec_write(void *_cookie, off_t position, const void *buffer,
+-	size_t *numBytes)
+-{
+-	sony_ec_device_info *device = (sony_ec_device_info *)_cookie;
+-
+-	// Accept a brightness level as an ASCII decimal string (e.g. "5"), so
+-	// it's directly testable from a shell with something like
+-	// `echo 5 > /dev/power/sony_ec/0`, without needing a dedicated tool.
+-	char text[8];
+-	size_t length = *numBytes;
+-	if (length >= sizeof(text))
+-		length = sizeof(text) - 1;
+-	if (user_memcpy(text, buffer, length) < B_OK)
+-		return B_BAD_ADDRESS;
+-	text[length] = '\0';
+-
+-	uint32 level = (uint32)strtoul(text, NULL, 10);
+-	status_t status = sony_ec_set_brightness(device, level);
+-
+-	*numBytes = length;
+-	return status;
+-}
+-
+-
+-static status_t
+-sony_ec_control(void *_cookie, uint32 op, void *arg, size_t len)
+-{
+-	return B_DEV_INVALID_IOCTL;
+-}
+-
+-
+-static status_t
+-sony_ec_close(void *cookie)
+-{
+-	return B_OK;
+-}
+-
+-
+-static status_t
+-sony_ec_free(void *cookie)
+-{
+-	return B_OK;
+-}
+-
+-
+-//	#pragma mark - driver module API
+-
+-
+-static float
+-sony_ec_support(device_node *parent)
+-{
+-	const char *bus;
+-	if (sDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false)
+-			!= B_OK || strcmp(bus, "acpi") != 0) {
+-		return 0.0;
+-	}
+-
+-	uint32 deviceType;
+-	if (sDeviceManager->get_attr_uint32(parent, ACPI_DEVICE_TYPE_ITEM,
+-			&deviceType, false) != B_OK || deviceType != ACPI_TYPE_DEVICE) {
+-		return 0.0;
+-	}
+-
+-	const char *hid;
+-	if (sDeviceManager->get_attr_string(parent, ACPI_DEVICE_HID_ITEM, &hid,
+-			false) != B_OK || strcmp(hid, SONY_EC_HID) != 0) {
+-		return 0.0;
+-	}
+-
+-	TRACE("found Sony SNC device (%s)\n", hid);
+-	return 0.6;
+-}
+-
+-
+-static status_t
+-sony_ec_register_device(device_node *node)
+-{
+-	device_attr attrs[] = {
+-		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
+-			{ .string = "Sony Notebook Control" }},
+-		{ NULL }
+-	};
+-
+-	return sDeviceManager->register_node(node, SONY_EC_MODULE_NAME, attrs,
+-		NULL, NULL);
+-}
+-
+-
+-static status_t
+-sony_ec_init_driver(device_node *node, void **_driverCookie)
+-{
+-	*_driverCookie = node;
+-	return B_OK;
+-}
+-
+-
+-static void
+-sony_ec_uninit_driver(void *driverCookie)
+-{
+-	if (sSonyEcDevice == NULL)
+-		return;
+-
+-	sSonyEcDevice->acpi->remove_notify_handler(sSonyEcDevice->acpi_cookie,
+-		ACPI_DEVICE_NOTIFY, sony_ec_notify_handler);
+-	free(sSonyEcDevice);
+-	sSonyEcDevice = NULL;
+-}
+-
+-
+-static status_t
+-sony_ec_deferred_bt_power_on(void *_device)
+-{
+-	sony_ec_device_info *device = (sony_ec_device_info *)_device;
+-
+-	// Well past the boot-time USB/ATA enumeration window; see the comment
+-	// at the spawn site.
+-	snooze(10000000);
+-
+-	if (sSonyEcDevice != device)
+-		return B_OK;
+-
+-	uint32 btPowerResult = 0;
+-	status_t btPowerStatus = sony_ec_call_handle(device, 0x0124, 0x030600,
+-		&btPowerResult);
+-	uint32 btStateResult = 0;
+-	sony_ec_call_handle(device, 0x0124, 0x0500, &btStateResult);
+-	TRACE("boot-time BT power on: %s, readback 0x%04" B_PRIx32 "\n",
+-		strerror(btPowerStatus), btStateResult);
+-	return B_OK;
+-}
+-
+-
+-static status_t
+-sony_ec_register_child_devices(void *_cookie)
+-{
+-	device_node *node = (device_node *)_cookie;
+-
+-	// Set up (and probe) the device here, unconditionally, rather than in
+-	// init_device(): init_device() is only called once something actually
+-	// opens power/sony_ec/0, and nothing does that on its own -- this is a
+-	// bring-up/diagnostic driver that needs its capability table logged
+-	// and its notify handler installed at boot regardless of whether any
+-	// client ever opens the device node.
+-	sony_ec_device_info *device = (sony_ec_device_info *)calloc(1,
+-		sizeof(*device));
+-	if (device == NULL)
+-		return B_NO_MEMORY;
+-
+-	device->node = node;
+-
+-	device_node *parent = sDeviceManager->get_parent_node(node);
+-	sDeviceManager->get_driver(parent, (driver_module_info **)&device->acpi,
+-		(void **)&device->acpi_cookie);
+-	sDeviceManager->put_node(parent);
+-
+-	if (device->acpi == NULL) {
+-		ERROR("could not get acpi device driver from parent node\n");
+-		free(device);
+-		return B_ERROR;
+-	}
+-
+-	if (device->acpi->install_notify_handler(device->acpi_cookie,
+-			ACPI_DEVICE_NOTIFY, sony_ec_notify_handler, device) != B_OK) {
+-		ERROR("can't install notify handler\n");
+-	}
+-
+-	sony_ec_probe_capabilities(device);
+-	sony_ec_init_backlight();
+-
+-	sSonyEcDevice = device;
+-
+-	// Enable Bluetooth module power once at boot, deferred well past the
+-	// boot-time USB/ATA enumeration window (an EC call made synchronously
+-	// right here was observed to collide with it). The EC never turns
+-	// H8EC.BTPW on by itself, so without this the module sits half-powered
+-	// (presence pull-up on standby power, logic dead) -- and a half-
+-	// powered device on the bus is exactly what was observed to babble
+-	// the companion UHCI controller into "host process error" halts
+-	// during every boot's enumeration attempts. The notify handler also
+-	// re-requests BT power on every wireless-switch toggle, mirroring the
+-	// WLAN handling.
+-	thread_id thread = spawn_kernel_thread(sony_ec_deferred_bt_power_on,
+-		"sony_ec bt power on", B_LOW_PRIORITY, device);
+-	if (thread >= 0)
+-		resume_thread(thread);
+-
+-	return sDeviceManager->publish_device(node, "power/sony_ec/0",
+-		SONY_EC_DEVICE_MODULE_NAME);
+-}
+-
+-
+-module_dependency module_dependencies[] = {
+-	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info **)&sDeviceManager },
+-	{ B_ACPI_MODULE_NAME, (module_info **)&sAcpi },
+-	{ B_PCI_MODULE_NAME, (module_info **)&sPci },
+-	{}
+-};
+-
+-
+-driver_module_info sony_ec_driver_module = {
+-	{
+-		SONY_EC_MODULE_NAME,
+-		0,
+-		NULL
+-	},
+-
+-	sony_ec_support,
+-	sony_ec_register_device,
+-	sony_ec_init_driver,
+-	sony_ec_uninit_driver,
+-	sony_ec_register_child_devices,
+-	NULL,	// rescan
+-	NULL,	// removed
+-};
+-
+-
+-struct device_module_info sony_ec_device_module = {
+-	{
+-		SONY_EC_DEVICE_MODULE_NAME,
+-		0,
+-		NULL
+-	},
+-
+-	sony_ec_init_device,
+-	sony_ec_uninit_device,
+-	NULL,
+-
+-	sony_ec_open,
+-	sony_ec_close,
+-	sony_ec_free,
+-	sony_ec_read,
+-	sony_ec_write,
+-	NULL,
+-	sony_ec_control,
+-	NULL,
+-	NULL
+-};
+-
+-module_info *modules[] = {
+-	(module_info *)&sony_ec_driver_module,
+-	(module_info *)&sony_ec_device_module,
+-	(module_info *)&sSonyEcBacklightModule,
+-	NULL
+-};
+diff --git a/src/add-ons/kernel/drivers/power/sony_snc/sony_snc.cpp b/src/add-ons/kernel/drivers/power/sony_snc/sony_snc.cpp
+index 9287c4c888..5c66f1c1d7 100644
+--- a/src/add-ons/kernel/drivers/power/sony_snc/sony_snc.cpp
++++ b/src/add-ons/kernel/drivers/power/sony_snc/sony_snc.cpp
+@@ -22,10 +22,12 @@
+ 
+ 
+ #include <ACPI.h>
++#include <PCI.h>
+ #include <usb/USB_hid.h>
+ #include <usb/USB_hid_page_consumer.h>
+ #include <usb/USB_hid_page_generic_desktop.h>
+ 
++#include <backlight.h>
+ #include <keyboard_mouse_driver.h>
+ #include <kernel.h>
+ #include <sony_snc.h>
+@@ -75,8 +77,23 @@
+ 
+ // wireless (handles 0x0124, 0x0135)
+ #define SNC_WIRELESS_SWITCH_GET			0x0200
++#define SNC_WIRELESS_WLAN_ON			0x030400
++#define SNC_WIRELESS_BLUETOOTH_ON		0x030600
+ #define SNC_RADIO_LIST_SIZE				32
+ 
++// Panel backlight of the VAIO P (Intel SCH graphics): the "legacy backlight
++// brightness" byte in the PCI configuration space of the graphics device. The
++// firmware's SBRT method only records the level there.
++#define SCH_GRAPHICS_VENDOR_ID			0x8086
++#define SCH_GRAPHICS_DEVICE_ID			0x8108
++#define SCH_GRAPHICS_LBB				0xf4
++#define SNC_MAX_BRIGHTNESS				8
++#define SNC_HOTKEY_BRIGHTNESS_DOWN		0x05
++#define SNC_HOTKEY_BRIGHTNESS_UP		0x06
++
++// how long after boot the Bluetooth module is powered on
++#define SNC_BLUETOOTH_DELAY				10000000
++
+ // hotkey codes reported by handle 0x0100; bit 7 is set on press
+ #define SNC_HOTKEY_PRESSED				0x80
+ #define SNC_HOTKEY_CODE_MASK			0x7f
+@@ -98,6 +115,12 @@
+ 
+ 
+ static device_manager_info* sDeviceManager;
++static pci_module_info* sPCI;
++
++static bool sHasSCHBacklight;
++static pci_info sSCHGraphics;
++static uint32 sBrightness = SNC_MAX_BRIGHTNESS;
++static bool sBacklightOff;
+ 
+ 
+ typedef struct sony_snc_device {
+@@ -108,6 +131,9 @@ typedef struct sony_snc_device {
+ 	bool					has_handles;
+ 	uint16					handles[SNC_MAX_HANDLES];
+ 	uint32					event_mask;
++	thread_id				bluetooth_thread;
++	sem_id					bluetooth_sem;
++		// deleted to stop the thread
+ 	bool					notify_installed;
+ 
+ 	// handles of the functions offered through the control device, 0 if
+@@ -424,6 +450,108 @@ snc_disable_events(sony_snc_device* device)
+ }
+ 
+ 
++//	#pragma mark - VAIO P
++
++
++static void
++snc_write_backlight(uint32 level)
++{
++	sPCI->write_pci_config(sSCHGraphics.bus, sSCHGraphics.device,
++		sSCHGraphics.function, SCH_GRAPHICS_LBB, 1,
++		255 * level / SNC_MAX_BRIGHTNESS);
++}
++
++
++static void
++snc_set_brightness(sony_snc_device* device, uint32 level)
++{
++	sBrightness = min_c(level, (uint32)SNC_MAX_BRIGHTNESS);
++	sBacklightOff = false;
++	snc_write_backlight(sBrightness);
++
++	// let the firmware remember the level
++	if (snc_call(device, "SBRT", &sBrightness, NULL) != B_OK)
++		ERROR("could not store the brightness\n");
++}
++
++
++/*!	Lets the graphics driver switch the backlight off with the screen. */
++static status_t
++snc_backlight_set_power(bool on)
++{
++	if (!sHasSCHBacklight)
++		return B_NOT_SUPPORTED;
++
++	if (on == !sBacklightOff)
++		return B_OK;
++
++	sBacklightOff = !on;
++	snc_write_backlight(on ? sBrightness : 0);
++	return B_OK;
++}
++
++
++static void
++snc_radios_on(sony_snc_device* device)
++{
++	snc_call_handle(device, device->wireless_handle, SNC_WIRELESS_WLAN_ON,
++		NULL);
++	snc_call_handle(device, device->wireless_handle, SNC_WIRELESS_BLUETOOTH_ON,
++		NULL);
++}
++
++
++/*!	The firmware leaves the Bluetooth module half powered, which disturbs the
++	USB controller it is connected to. Powering it on has to wait until the USB
++	devices were enumerated.
++*/
++static status_t
++snc_bluetooth_thread(void* _device)
++{
++	sony_snc_device* device = (sony_snc_device*)_device;
++
++	if (acquire_sem_etc(device->bluetooth_sem, 1, B_RELATIVE_TIMEOUT,
++			SNC_BLUETOOTH_DELAY) == B_TIMED_OUT) {
++		snc_call_handle(device, device->wireless_handle,
++			SNC_WIRELESS_BLUETOOTH_ON, NULL);
++	}
++	return B_OK;
++}
++
++
++static void
++snc_setup_vaio_p(sony_snc_device* device)
++{
++	device->bluetooth_thread = -1;
++	device->bluetooth_sem = -1;
++
++	for (int32 i = 0; sPCI->get_nth_pci_info(i, &sSCHGraphics) == B_OK; i++) {
++		if (sSCHGraphics.vendor_id == SCH_GRAPHICS_VENDOR_ID
++			&& sSCHGraphics.device_id == SCH_GRAPHICS_DEVICE_ID) {
++			sHasSCHBacklight = true;
++			break;
++		}
++	}
++	if (!sHasSCHBacklight)
++		return;
++
++	uint32 level;
++	if (snc_call(device, "GBRT", NULL, &level) == B_OK)
++		sBrightness = min_c(level, (uint32)SNC_MAX_BRIGHTNESS);
++
++	if (device->wireless_handle == 0)
++		return;
++
++	device->bluetooth_sem = create_sem(0, "sony_snc bluetooth");
++	if (device->bluetooth_sem < 0)
++		return;
++	device->bluetooth_thread = spawn_kernel_thread(snc_bluetooth_thread,
++		"sony_snc bluetooth", B_LOW_PRIORITY, device);
++	if (device->bluetooth_thread >= 0)
++		resume_thread(device->bluetooth_thread);
++}
++
++
+ //	#pragma mark - key queue
+ 
+ 
+@@ -478,6 +606,20 @@ snc_notify_handler(acpi_handle _device, uint32 value, void* context)
+ 	}
+ 
+ 	uint16 handle = device->handles[value - SNC_NOTIFY_HANDLE_BASE];
++
++	if (sHasSCHBacklight) {
++		// acknowledge the event
++		uint32 event = (uint32)1 << (value - SNC_NOTIFY_HANDLE_BASE);
++		snc_call(device, "SN05", &event, NULL);
++
++		if (handle == device->wireless_handle && handle != 0) {
++			// The firmware does not always power the radios on again when
++			// the switch is turned on. It ignores this while it is off.
++			snc_radios_on(device);
++			return;
++		}
++	}
++
+ 	if (handle != 0x0100 && handle != 0x0127) {
+ 		TRACE("ignoring notification 0x%02" B_PRIx32 " (handle 0x%04x)\n",
+ 			value, handle);
+@@ -491,6 +633,22 @@ snc_notify_handler(acpi_handle _device, uint32 value, void* context)
+ 	}
+ 
+ 	TRACE("hotkey 0x%02" B_PRIx32 "\n", result & 0xff);
++
++	if (sHasSCHBacklight) {
++		// Nothing else can change the brightness of this panel.
++		uint32 code = result & SNC_HOTKEY_CODE_MASK;
++		if (code == SNC_HOTKEY_BRIGHTNESS_DOWN
++			|| code == SNC_HOTKEY_BRIGHTNESS_UP) {
++			if ((result & SNC_HOTKEY_PRESSED) == 0)
++				return;
++			if (code == SNC_HOTKEY_BRIGHTNESS_UP)
++				snc_set_brightness(device, sBrightness + 1);
++			else if (sBrightness > 0)
++				snc_set_brightness(device, sBrightness - 1);
++			return;
++		}
++	}
++
+ 	snc_queue_key(device, result & 0xff, when);
+ }
+ 
+@@ -920,6 +1078,7 @@ sony_snc_init_driver(device_node* node, void** _driverCookie)
+ 
+ 	snc_setup_handles(device);
+ 	snc_setup_features(device);
++	snc_setup_vaio_p(device);
+ 
+ 	status_t status = device->acpi->install_notify_handler(
+ 		device->acpi_cookie, ACPI_DEVICE_NOTIFY, snc_notify_handler, device);
+@@ -940,6 +1099,12 @@ sony_snc_uninit_driver(void* driverCookie)
+ {
+ 	sony_snc_device* device = (sony_snc_device*)driverCookie;
+ 
++	delete_sem(device->bluetooth_sem);
++	if (device->bluetooth_thread >= 0) {
++		status_t result;
++		wait_for_thread(device->bluetooth_thread, &result);
++	}
++
+ 	snc_disable_events(device);
+ 
+ 	if (device->notify_installed) {
+@@ -982,6 +1147,7 @@ sony_snc_register_child_devices(void* driverCookie)
+ 
+ module_dependency module_dependencies[] = {
+ 	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&sDeviceManager },
++	{ B_PCI_MODULE_NAME, (module_info**)&sPCI },
+ 	{}
+ };
+ 
+@@ -1049,9 +1215,21 @@ struct device_module_info sony_snc_control_module = {
+ };
+ 
+ 
++static backlight_module_info sBacklightModule = {
++	{
++		BACKLIGHT_MODULE_NAME,
++		0,
++		NULL
++	},
++
++	snc_backlight_set_power
++};
++
++
+ module_info* modules[] = {
+ 	(module_info*)&sony_snc_driver_module,
+ 	(module_info*)&sony_snc_keyboard_module,
+ 	(module_info*)&sony_snc_control_module,
++	(module_info*)&sBacklightModule,
+ 	NULL
+ };
+-- 
+2.53.0
+

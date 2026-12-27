@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wainohito <340108597+wainohito@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:05:04 +0900
+Subject: [PATCH 09/22] TubeView: replace sessions that YouTube refuses
+
+About one session in six gets addresses that all answer 403, for every
+film and quality. Try the address the way the player will, and start
+another session if it is refused. One session now serves all qualities.
+
+Assisted-by: Claude Code (Claude Opus 5.6)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+Signed-off-by: wainohito <340108597+wainohito@users.noreply.github.com>
+---
+ src/apps/tubeview/tubeview_helper.py | 58 +++++++++++++++++++++-------
+ 1 file changed, 44 insertions(+), 14 deletions(-)
+
+diff --git a/src/apps/tubeview/tubeview_helper.py b/src/apps/tubeview/tubeview_helper.py
+index d18223b83a..64913be22d 100644
+--- a/src/apps/tubeview/tubeview_helper.py
++++ b/src/apps/tubeview/tubeview_helper.py
+@@ -26,6 +26,7 @@ import shutil
+ import sys
+ import threading
+ import time
++import urllib.error
+ import urllib.request
+ import zipfile
+ 
+@@ -37,7 +38,8 @@ WEEK = 7 * 24 * 3600
+ 
+ output = threading.Lock()
+ library = threading.Lock()
+-downloaders = {}
++playing = threading.Lock()
++session = None
+ 
+ 
+ def say(*fields):
+@@ -107,22 +109,20 @@ class Quiet:
+     info = warning = error = debug
+ 
+ 
+-def downloader(format=None):
+-    """Under the lock: importing and setting up takes seconds."""
++def downloader(broken=None):
++    """One for everything: setting it up takes seconds. It is replaced if it
++    is the broken one."""
++    global session
+     with library:
+-        if format not in downloaders:
++        if session is None or session is broken:
+             import yt_dlp
+-            options = {
++            session = yt_dlp.YoutubeDL({
+                 "quiet": True, "no_warnings": True, "logger": Quiet(),
+                 "noplaylist": True, "socket_timeout": 20,
+                 "cachedir": os.path.join(CACHE, "data"),
+-            }
+-            if format is None:
+-                options["extract_flat"] = True
+-            else:
+-                options["format"] = format
+-            downloaders[format] = yt_dlp.YoutubeDL(options)
+-        return downloaders[format]
++                "extract_flat": True,
++            })
++        return session
+ 
+ 
+ def formats(height):
+@@ -163,16 +163,46 @@ def search(request, text):
+     say("D", request)
+ 
+ 
++def is_served(url):
++    # To the end, as the player asks: a small piece is never refused.
++    request = urllib.request.Request(url, headers={"Range": "bytes=0-"})
++    try:
++        with urllib.request.urlopen(request, timeout=15) as answer:
++            answer.read(1024)
++    except urllib.error.HTTPError as error:
++        return error.code != 403
++    except OSError:
++        pass    # the player tries for itself
++    return True
++
++
+ def play(request, address, height):
+     if not re.match(r"https?://", address):
+         address = "https://www.youtube.com/watch?v=" + address
+-    info = downloader(formats(int(height))).extract_info(address,
+-                                                         download=False)
++    broken = None
++    # Now and then YouTube refuses every address a session gets, whatever the
++    # film, while the next session's are fine.
++    for attempt in range(4):
++        with playing:
++            ydl = downloader(broken)
++            ydl.format_selector = ydl.build_format_selector(
++                formats(int(height)))
++            info = ydl.extract_info(address, download=False)
++        streams = info.get("requested_formats") or [info]
++        if "url" not in streams[0] or is_served(streams[0]["url"]):
++            break
++        broken = ydl
++        print("session refused", file=sys.stderr)
++    else:
++        raise ValueError("YouTube に接続を断られました。少し待ってから"
++                         "もう一度試してください")
+     if info.get("entries"):
+         info = info["entries"][0]
+     if info.get("is_live"):
+         raise ValueError("ライブ配信には対応していません")
+     streams = info.get("requested_formats") or [info]
++    if "url" not in streams[0]:
++        raise ValueError("動画が見つかりません")
+     say("P", request, info.get("title") or "", int(info.get("duration") or 0),
+         streams[0].get("height") or 0, streams[0]["url"],
+         streams[1]["url"] if len(streams) > 1 else "")
+-- 
+2.53.0
+
